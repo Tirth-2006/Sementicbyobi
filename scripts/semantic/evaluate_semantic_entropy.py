@@ -1,5 +1,6 @@
 """Evaluate semantic entropy across an existing generated-answer dataset."""
 import argparse
+import hashlib
 import json
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
@@ -14,6 +15,7 @@ from uncertainty.semantic.clustering import (
 from uncertainty.semantic.semantic_entropy import calculate_entropy
 from uncertainty.hidden_states.checkpoint import QuestionCheckpoint
 from uncertainty.config import DEFAULT_CONFIG_PATH, load_yaml_config
+from uncertainty.utils.provenance import sha256_file
 
 
 def load_dataset(input_path: Path) -> Dict[str, Any]:
@@ -63,6 +65,65 @@ def load_question_from_entry(
     return question, responses
 
 
+def evaluate_question(
+    nli: NLIModel,
+    entry: Dict[str, Any],
+    question_id: str,
+    entailment_threshold: float,
+) -> Dict[str, Any]:
+    """Cluster and summarize one question through the shared evaluation path."""
+    if not isinstance(entry, dict):
+        raise ValueError(f"Question {question_id!r} is not an object")
+    question, answers = load_question_from_entry(entry, question_id)
+    clusters, comparisons = cluster_answers(
+        nli, question, answers, entailment_threshold
+    )
+    return {
+        "question": question,
+        "reference_answers": entry.get("reference_answers", []),
+        "responses": [
+            {"index": index, "response": answer}
+            for index, answer in enumerate(answers)
+        ],
+        "clusters": [
+            {
+                "indices": cluster,
+                "responses": [answers[index] for index in cluster],
+                "size": len(cluster),
+            }
+            for cluster in clusters
+        ],
+        "entropy_nats": calculate_entropy(clusters, len(answers)),
+        "num_responses": len(answers),
+        "num_pairs": len(comparisons),
+        "mutually_entailing_pairs": sum(
+            item["mutually_entail"] for item in comparisons
+        ),
+        "pairwise_comparisons": comparisons,
+    }
+
+
+def _implementation_fingerprint() -> str:
+    source_paths = {
+        Path(__file__),
+        Path(cluster_answers.__code__.co_filename),
+        Path(calculate_entropy.__code__.co_filename),
+    }
+    digest = hashlib.sha256()
+    for path in sorted(source_paths, key=lambda item: item.name):
+        digest.update(path.name.encode("utf-8"))
+        digest.update(bytes.fromhex(sha256_file(path)))
+    return digest.hexdigest()
+
+
+def _write_run_metadata(path: Path, metadata: Dict[str, Any]) -> None:
+    temporary_path = path.with_name(path.name + ".tmp")
+    temporary_path.write_text(
+        json.dumps(metadata, indent=2) + "\n", encoding="utf-8"
+    )
+    temporary_path.replace(path)
+
+
 def evaluate_dataset(
     nli: NLIModel,
     dataset: Dict[str, Any],
@@ -77,43 +138,20 @@ def evaluate_dataset(
 
     questions: Dict[str, Any] = {}
     for question_id, entry in generations.items():
-        if not isinstance(entry, dict):
-            raise ValueError(f"Question {question_id!r} is not an object")
-
-        question, answers = load_question_from_entry(entry, question_id)
-        clusters, comparisons = cluster_answers(
-            nli, question, answers, entailment_threshold
+        questions[question_id] = evaluate_question(
+            nli, entry, question_id, entailment_threshold
         )
-        questions[question_id] = {
-            "question": question,
-            "reference_answers": entry.get("reference_answers", []),
-            "responses": [
-                {"index": index, "response": answer}
-                for index, answer in enumerate(answers)
-            ],
-            "clusters": [
-                {
-                    "indices": cluster,
-                    "responses": [answers[index] for index in cluster],
-                    "size": len(cluster),
-                }
-                for cluster in clusters
-            ],
-            "entropy_nats": calculate_entropy(clusters, len(answers)),
-            "num_responses": len(answers),
-            "num_pairs": len(comparisons),
-            "mutually_entailing_pairs": sum(
-                item["mutually_entail"] for item in comparisons
-            ),
-            "pairwise_comparisons": comparisons,
-        }
 
     return {
         "metadata": {
-            "source_file": str(source_file),
+            "source_file": source_file.name,
             "model": nli_model_name,
+            "entailment_label_index": getattr(
+                nli, "entailment_label_index", None
+            ),
             "clustering": "greedy_complete_linkage",
             "entailment_threshold": entailment_threshold,
+            "implementation_sha256": _implementation_fingerprint(),
             "entropy": "frequency_based_shannon_entropy",
             "num_questions": len(questions),
         },
@@ -144,15 +182,19 @@ def evaluate_dataset_checkpointed(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     question_dir = output_path.parent / f"{output_path.stem}.questions"
     question_dir.mkdir(parents=True, exist_ok=True)
+    run_metadata_path = output_path.with_name(
+        f"{output_path.name}.run_metadata.json"
+    )
+    input_sha256 = sha256_file(input_path)
+    implementation_sha256 = _implementation_fingerprint()
     checkpoint = QuestionCheckpoint(
         output_path.with_name(output_path.name + ".checkpoint.json"),
         question_ids,
         {
-            "input": str(input_path.resolve()),
-            "input_size": input_path.stat().st_size,
-            "input_mtime_ns": input_path.stat().st_mtime_ns,
+            "input_sha256": input_sha256,
             "nli_model": nli_model_name,
             "entailment_threshold": entailment_threshold,
+            "implementation_sha256": implementation_sha256,
         },
         resume,
     )
@@ -165,46 +207,73 @@ def evaluate_dataset_checkpointed(
     if pending:
         print(f"Loading NLI model {nli_model_name}...")
         nli = load_nli_pipeline(nli_model_name)
-    entailment_index = (
-        getattr(nli, "entailment_label_index", None)
-        if nli is not None
-        else None
-    )
+        entailment_index = getattr(nli, "entailment_label_index", None)
+        if type(entailment_index) is not int:
+            raise ValueError("Loaded NLI model did not expose its entailment label index")
+        run_metadata = {
+            "nli_model": nli_model_name,
+            "entailment_label_index": entailment_index,
+            "input_sha256": input_sha256,
+            "implementation_sha256": implementation_sha256,
+        }
+        _write_run_metadata(run_metadata_path, run_metadata)
+    else:
+        if run_metadata_path.is_file():
+            run_metadata = json.loads(run_metadata_path.read_text(encoding="utf-8"))
+            entailment_index = run_metadata.get("entailment_label_index")
+            if (
+                run_metadata.get("nli_model") != nli_model_name
+                or type(entailment_index) is not int
+                or run_metadata.get("input_sha256") != input_sha256
+                or run_metadata.get("implementation_sha256")
+                != implementation_sha256
+            ):
+                raise ValueError(
+                    f"Invalid semantic run metadata in {run_metadata_path}"
+                )
+        elif output_path.is_file():
+            previous = load_dataset(output_path)
+            entailment_index = previous.get("metadata", {}).get(
+                "entailment_label_index"
+            )
+            if type(entailment_index) is not int:
+                raise ValueError(
+                    "Completed semantic results lack entailment label provenance"
+                )
+            _write_run_metadata(
+                run_metadata_path,
+                {
+                    "nli_model": nli_model_name,
+                    "entailment_label_index": entailment_index,
+                    "input_sha256": input_sha256,
+                    "implementation_sha256": implementation_sha256,
+                },
+            )
+        else:
+            print(f"Loading NLI model {nli_model_name} to restore run metadata...")
+            nli = load_nli_pipeline(nli_model_name)
+            entailment_index = getattr(nli, "entailment_label_index", None)
+            if type(entailment_index) is not int:
+                raise ValueError(
+                    "Loaded NLI model did not expose its entailment label index"
+                )
+            _write_run_metadata(
+                run_metadata_path,
+                {
+                    "nli_model": nli_model_name,
+                    "entailment_label_index": entailment_index,
+                    "input_sha256": input_sha256,
+                    "implementation_sha256": implementation_sha256,
+                },
+            )
 
     for question_index in pending:
         question_id = question_ids[question_index]
-        entry = generations[question_id]
-        if not isinstance(entry, dict):
-            raise ValueError(f"Question {question_id!r} is not an object")
-        question, answers = load_question_from_entry(entry, question_id)
         if nli is None:
             raise RuntimeError("NLI model was not initialized")
-        clusters, comparisons = cluster_answers(
-            nli, question, answers, entailment_threshold
+        question_result = evaluate_question(
+            nli, generations[question_id], question_id, entailment_threshold
         )
-        question_result = {
-            "question": question,
-            "reference_answers": entry.get("reference_answers", []),
-            "responses": [
-                {"index": index, "response": answer}
-                for index, answer in enumerate(answers)
-            ],
-            "clusters": [
-                {
-                    "indices": cluster,
-                    "responses": [answers[index] for index in cluster],
-                    "size": len(cluster),
-                }
-                for cluster in clusters
-            ],
-            "entropy_nats": calculate_entropy(clusters, len(answers)),
-            "num_responses": len(answers),
-            "num_pairs": len(comparisons),
-            "mutually_entailing_pairs": sum(
-                item["mutually_entail"] for item in comparisons
-            ),
-            "pairwise_comparisons": comparisons,
-        }
         question_path = question_dir / f"{question_index:08d}.json"
         temporary_path = question_path.with_name(question_path.name + ".tmp")
         temporary_path.write_text(
@@ -215,15 +284,17 @@ def evaluate_dataset_checkpointed(
         checkpoint.mark_completed(question_index)
 
     metadata = {
-        "source_file": str(input_path),
+        "source_file": input_path.name,
         "model": nli_model_name,
         "clustering": "greedy_complete_linkage",
         "entailment_threshold": entailment_threshold,
         "entailment_label_index": entailment_index,
+        "input_sha256": input_sha256,
+        "implementation_sha256": implementation_sha256,
         "entropy": "frequency_based_shannon_entropy",
         "num_questions": len(question_ids),
         "question_indexing": "lexicographically sorted question IDs",
-        "resume_checkpoint": str(checkpoint.path),
+        "resume_checkpoint": checkpoint.path.name,
     }
     temporary_output = output_path.with_name(output_path.name + ".tmp")
     with temporary_output.open("w", encoding="utf-8") as file:

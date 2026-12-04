@@ -1,6 +1,7 @@
 """Extract and evaluate post-token hidden-state dispersion."""
 import argparse
 import json
+import math
 from pathlib import Path
 
 import numpy as np
@@ -13,6 +14,38 @@ from uncertainty.hidden_states.checkpoint import (
     mean_rows,
     open_memmap,
 )
+from uncertainty.models import (
+    model_loading_identity,
+    model_loading_metadata,
+    model_loading_options_from_generation,
+)
+from uncertainty.utils.provenance import sha256_file
+
+
+def resolve_relative_hidden_state_depth(
+    layer_count: int, depth: str
+) -> tuple[int, str]:
+    """Resolve a percent depth or ``last`` to a returned hidden-state index."""
+    if type(layer_count) is not int or layer_count < 1:
+        raise ValueError("layer_count must be a positive integer")
+    normalized = depth.strip().lower()
+    if normalized == "last":
+        return layer_count, "last"
+    if normalized.endswith("%"):
+        try:
+            fraction = float(normalized[:-1]) / 100
+        except ValueError as error:
+            raise ValueError(f"Invalid relative hidden-state depth: {depth}") from error
+        label = f"{fraction * 100:g}pct"
+    else:
+        try:
+            fraction = float(normalized)
+        except ValueError as error:
+            raise ValueError(f"Invalid relative hidden-state depth: {depth}") from error
+        label = f"{fraction * 100:g}pct"
+    if not math.isfinite(fraction) or not 0 <= fraction <= 1:
+        raise ValueError("Relative hidden-state depth must be between 0% and 100%")
+    return math.floor(fraction * layer_count + 0.5), label
 
 
 def extract_post_token_vector(
@@ -71,6 +104,10 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH)
     parser.add_argument("--hidden-state-index", type=int)
+    parser.add_argument(
+        "--hidden-state-depth",
+        help="Relative transformer depth (e.g. 50%%, 75%%, or last)",
+    )
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args(argv)
     try:
@@ -88,6 +125,10 @@ def main(argv: list[str] | None = None) -> None:
         if args.hidden_state_index is not None
         else configured_hidden_state_index
     )
+    if args.hidden_state_depth is not None and args.hidden_state_index is not None:
+        parser.error(
+            "--hidden-state-depth and --hidden-state-index are mutually exclusive"
+        )
     correctness_path = args.correctness_file or args.generation_file.with_name(
         f"{args.generation_file.stem}_low_temp_correctness.json"
     )
@@ -112,9 +153,9 @@ def main(argv: list[str] | None = None) -> None:
         or Path(model_name).name != model_name
     ):
         raise ValueError("--model-name must be a non-empty name, not a path")
-    output_dir = base_output_dir / model_name / "post_token"
-    output_dir.mkdir(parents=True, exist_ok=True)
-    tokenizer, model = original.load_model(model_dir)
+    loading_options = model_loading_options_from_generation(generation_data)
+    tokenizer, model = original.load_model(model_dir, **loading_options)
+    loading_metadata = model_loading_metadata(model)
     config = model.config
     hidden_size = getattr(config, "hidden_size", None)
     if hidden_size is None:
@@ -127,24 +168,45 @@ def main(argv: list[str] | None = None) -> None:
     if type(layer_count) is not int or layer_count < 1:
         raise ValueError("Model config must define layer count")
     hidden_states = layer_count + 1
-    actual_hidden_state_index = (
-        requested_hidden_state_index
-        if requested_hidden_state_index >= 0
-        else hidden_states + requested_hidden_state_index
-    )
+    relative_depth_label = None
+    relative_depth = None
+    if args.hidden_state_depth is not None:
+        actual_hidden_state_index, relative_depth_label = (
+            resolve_relative_hidden_state_depth(
+                layer_count, args.hidden_state_depth
+            )
+        )
+        relative_depth = (
+            "last"
+            if relative_depth_label == "last"
+            else float(relative_depth_label.removesuffix("pct")) / 100
+        )
+    else:
+        actual_hidden_state_index = (
+            requested_hidden_state_index
+            if requested_hidden_state_index >= 0
+            else hidden_states + requested_hidden_state_index
+        )
     if actual_hidden_state_index < 0 or actual_hidden_state_index >= hidden_states:
         raise ValueError(
             f"Hidden-state index {requested_hidden_state_index} is invalid for "
             f"{hidden_states} returned states"
         )
+    output_name = (
+        f"post_token_depth_{relative_depth_label}"
+        if relative_depth_label is not None
+        else "post_token"
+    )
+    output_dir = base_output_dir / model_name / output_name
+    output_dir.mkdir(parents=True, exist_ok=True)
     run_config = {
-        "generation_file": str(args.generation_file.resolve()),
-        "generation_file_size": args.generation_file.stat().st_size,
-        "generation_file_mtime_ns": args.generation_file.stat().st_mtime_ns,
-        "correctness_file": str(args.correctness_file.resolve()),
-        "model_dir": str(model_dir),
+        "generation_file_sha256": sha256_file(args.generation_file),
+        "correctness_file_sha256": sha256_file(correctness_path),
         "model_name": model_name,
+        "model_revision": getattr(config, "_commit_hash", None),
+        "model_loading": model_loading_identity(model),
         "hidden_state_index": actual_hidden_state_index,
+        "hidden_state_relative_depth": relative_depth,
         "hidden_size": hidden_size,
         "answer_counts": response_counts,
     }
@@ -300,10 +362,9 @@ def main(argv: list[str] | None = None) -> None:
         "model": model_name,
         "model_path": str(model_dir),
         "model_revision": getattr(config, "_commit_hash", None),
-        "quantization": "4-bit NF4 with double quantization",
-        "compute_dtype": "float16",
-        "device_map": "auto",
+        **loading_metadata,
         "hidden_state_index": actual_hidden_state_index,
+        "hidden_state_relative_depth": relative_depth,
         "hidden_size": hidden_size,
         "position_alignment": "hidden state at selected answer token position p",
         "pooling": "mean over selected answer-token hidden states",

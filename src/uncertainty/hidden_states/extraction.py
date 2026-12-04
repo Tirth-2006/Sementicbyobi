@@ -49,7 +49,7 @@ def pool_hidden_states(
 ) -> np.ndarray:
     """Pool every returned layer over causal predictor positions.
 
-    Returns float16 of shape ``(layers, 4, hidden)`` with pooling order
+    Returns float32 of shape ``(layers, 4, hidden)`` with pooling order
     ``first, last, mean, max``.
     """
     import torch
@@ -66,7 +66,7 @@ def pool_hidden_states(
             )
         )
         pooled_layers.append(pooled.cpu().numpy())
-    return np.stack(pooled_layers, axis=0).astype(np.float16, copy=False)
+    return np.stack(pooled_layers, axis=0).astype(np.float32, copy=False)
 
 
 def extract_record(

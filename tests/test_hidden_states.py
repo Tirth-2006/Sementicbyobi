@@ -114,11 +114,22 @@ def test_pool_hidden_states_shapes_and_values():
     layer1 = -layer0
     pooled = pool_hidden_states((layer0, layer1), [1, 2, 3])
     assert pooled.shape == (2, 4, 4)  # layers, pooling, hidden
-    assert pooled.dtype == np.float16
+    assert pooled.dtype == np.float32
     np.testing.assert_allclose(pooled[0, 0], layer0[0, 1].numpy())  # first
     np.testing.assert_allclose(pooled[0, 1], layer0[0, 3].numpy())  # last
     np.testing.assert_allclose(pooled[0, 2], layer0[0, 1:4].mean(0).numpy())  # mean
     np.testing.assert_allclose(pooled[0, 3], layer0[0, 3].numpy())  # max (monotone data)
+
+
+def test_pool_hidden_states_preserves_values_above_float16_range():
+    torch = pytest.importorskip("torch")
+    from uncertainty.hidden_states.extraction import pool_hidden_states
+
+    hidden = torch.tensor([[[100_000.0], [200_000.0]]], dtype=torch.float32)
+    pooled = pool_hidden_states((hidden,), [0, 1])
+    assert pooled.dtype == np.float32
+    assert np.isfinite(pooled).all()
+    assert pooled[0, 2, 0] == pytest.approx(150_000.0)
 
 
 def test_mean_pool_helper_validation():

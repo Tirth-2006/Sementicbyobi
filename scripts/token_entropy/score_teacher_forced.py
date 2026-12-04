@@ -6,7 +6,12 @@ from typing import Any
 
 from uncertainty.config import resolve_model_dir
 from uncertainty.hidden_states.checkpoint import QuestionCheckpoint
-from uncertainty.models import load_quantized_causal_lm
+from uncertainty.models import (
+    load_causal_lm,
+    model_loading_metadata,
+    model_loading_options_from_generation,
+)
+from uncertainty.utils.provenance import sha256_file
 from uncertainty.token_uncertainty.teacher_forcing import (
     build_prompt,
     cluster_probabilities,
@@ -69,20 +74,18 @@ def main(argv: list[str] | None = None) -> None:
     question_output_dir = output_dir / "questions"
     question_output_dir.mkdir(parents=True, exist_ok=True)
     output_path = output_dir / "teacher_forced_scores.json"
+    loading_options = model_loading_options_from_generation(generations)
     run_config = {
-        "input": str(args.input.resolve()),
-        "input_size": args.input.stat().st_size,
-        "input_mtime_ns": args.input.stat().st_mtime_ns,
-        "clusters": str(clusters_path.resolve()),
-        "clusters_size": clusters_path.stat().st_size,
-        "clusters_mtime_ns": clusters_path.stat().st_mtime_ns,
-        "model_dir": str(model_dir),
+        "input_sha256": sha256_file(args.input),
+        "clusters_sha256": sha256_file(clusters_path),
         "model_name": model_name,
+        "model_loading": loading_options,
     }
     checkpoint = QuestionCheckpoint(
         output_dir / "checkpoint.json", question_ids, run_config, args.resume
     )
-    tokenizer, model, _ = load_quantized_causal_lm(model_dir)
+    tokenizer, model, _ = load_causal_lm(model_dir, **loading_options)
+    loading_metadata = model_loading_metadata(model)
 
     total_answers = 0
     failures: list[dict[str, Any]] = []
@@ -225,11 +228,11 @@ def main(argv: list[str] | None = None) -> None:
         raise ValueError(f"Expected {answer_count} answers, found {total_answers}")
     output_metadata = {
         "input_file": str(args.input),
-        "clusters_file": str(args.clusters),
+        "clusters_file": str(clusters_path),
         "model_dir": str(model_dir),
         "model_name": model_name,
         "model_revision": getattr(model.config, "_commit_hash", None),
-        "quantization": "4-bit NF4 with float16 compute",
+        **loading_metadata,
         "prompt_format": "saved raw few-shot prompt plus Question/Answer text",
         "probability_convention": "raw model softmax, not top-k/top-p filtered",
         "primary_scoring": "saved answer text without EOS",

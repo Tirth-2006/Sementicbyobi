@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -189,6 +190,13 @@ def test_generation_checkpoints_and_streams_variable_question_counts(
     class FakeGenerator:
         def __init__(self, _model_config):
             generator_instances.append(self)
+            self.model = SimpleNamespace(
+                _uncertainty_load_metadata={
+                    "quantization": "4bit_nf4_double",
+                    "compute_dtype": "float16",
+                    "device_map": "auto",
+                }
+            )
 
         def generate_multiple(self, prompt, gen_config):
             import torch
@@ -250,6 +258,22 @@ def test_generation_checkpoints_and_streams_variable_question_counts(
 
     generate_data.generate_dataset(config, resume=True, output_path=output_path)
     assert len(generator_instances) == 1
+
+    relocated_model_dir = tmp_path / "relocated" / "local-model"
+    relocated_model_dir.mkdir(parents=True)
+    (relocated_model_dir / "config.json").write_text("{}", encoding="utf-8")
+    relocated_config = ExperimentConfig(
+        model=ModelConfig(
+            model_name="test-model", model_dir=str(relocated_model_dir)
+        ),
+        generation=GenerationConfig(num_generations=2),
+        data=DataConfig(num_questions=question_count, num_few_shot=1),
+        output_dir=str(tmp_path),
+    )
+    assert (
+        generate_data.generate_dataset(relocated_config, resume=True)
+        == output_path
+    )
 
     repeated_config = ExperimentConfig(
         model=ModelConfig(model_name="test-model", model_dir=str(model_dir)),
@@ -490,6 +514,13 @@ def test_generation_resumes_after_a_partial_run(tmp_path: Path, monkeypatch) -> 
         def __init__(self, fail_on_call=None):
             self.calls = 0
             self.fail_on_call = fail_on_call
+            self.model = SimpleNamespace(
+                _uncertainty_load_metadata={
+                    "quantization": "4bit_nf4_double",
+                    "compute_dtype": "float16",
+                    "device_map": "auto",
+                }
+            )
 
         def generate_multiple(self, prompt, gen_config):
             assert prompt

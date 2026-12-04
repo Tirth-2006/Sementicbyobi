@@ -12,6 +12,7 @@ from uncertainty.config import DEFAULT_CONFIG_PATH, ExperimentConfig
 from uncertainty.data.prompt_builder import create_prompt_builder
 from uncertainty.generation.generator import CausalLMGenerator
 from uncertainty.hidden_states.checkpoint import QuestionCheckpoint
+from uncertainty.models import model_loading_metadata
 from uncertainty.utils.run_manifest import configuration_hash, write_run_manifest
 
 logging.basicConfig(
@@ -168,12 +169,21 @@ def generate_dataset(
     ):
         raise ValueError("Model name must be a non-empty name, not a path")
     model_dir = config.model.resolved_model_dir()
-    config_for_hash = config.to_dict()
-    config_for_hash.pop("output_dir", None)
-    config_for_hash["model"]["model_dir"] = str(model_dir.resolve())
+    portable_config = config.to_dict()
+    portable_config.pop("output_dir", None)
+    portable_config["model"]["model_dir"] = None
+    config_for_hash = dict(portable_config)
     config_for_hash["dataset_signature"] = dataset_signature
     config_for_hash["few_shot_question_ids"] = few_shot_ids
     config_hash = configuration_hash(config_for_hash)
+    legacy_config_for_hash = config.to_dict()
+    legacy_config_for_hash.pop("output_dir", None)
+    legacy_config_for_hash["model"].pop("compute_dtype", None)
+    legacy_config_for_hash["model"]["model_dir"] = str(model_dir.resolve())
+    legacy_config_for_hash["dataset_signature"] = dataset_signature
+    legacy_config_for_hash["few_shot_question_ids"] = few_shot_ids
+    legacy_config_hash = configuration_hash(legacy_config_for_hash)
+    using_legacy_output = False
     if output_path is None:
         output_path = (
             Path(config.output_dir)
@@ -183,6 +193,25 @@ def generate_dataset(
             / config_hash
             / "generations.json"
         )
+        legacy_output_path = (
+            Path(config.output_dir)
+            / model_name
+            / config.data.dataset_name
+            / str(len(validation_examples))
+            / legacy_config_hash
+            / "generations.json"
+        )
+        if (
+            resume
+            and not output_path.with_name(
+                output_path.name + ".checkpoint.json"
+            ).exists()
+            and legacy_output_path.with_name(
+                legacy_output_path.name + ".checkpoint.json"
+            ).is_file()
+        ):
+            output_path = legacy_output_path
+            using_legacy_output = True
     output_path.parent.mkdir(parents=True, exist_ok=True)
     question_dir = output_path.parent / f"{output_path.stem}.questions"
     question_dir.mkdir(parents=True, exist_ok=True)
@@ -190,13 +219,24 @@ def generate_dataset(
     config_path = output_path.with_name(output_path.stem + "_config.json")
     run_metadata_path = output_path.with_name(output_path.stem + "_metadata.json")
     run_config = {
-        "config": config.to_dict(),
+        "config": portable_config,
         "model_name": model_name,
-        "resolved_model_dir": str(model_dir),
+        "model_revision": config.model.revision,
         "few_shot_prompt": few_shot_prompt,
         "few_shot_indices": few_shot_indices,
         "dataset_signature": dataset_signature,
     }
+    if using_legacy_output:
+        legacy_config = config.to_dict()
+        legacy_config["model"].pop("compute_dtype", None)
+        run_config = {
+            "config": legacy_config,
+            "model_name": model_name,
+            "resolved_model_dir": str(model_dir),
+            "few_shot_prompt": few_shot_prompt,
+            "few_shot_indices": few_shot_indices,
+            "dataset_signature": dataset_signature,
+        }
     checkpoint = QuestionCheckpoint(
         checkpoint_path, question_ids, run_config, resume
     )
@@ -235,6 +275,11 @@ def generate_dataset(
     if pending:
         logger.info("Loading model...")
         generator = CausalLMGenerator(config.model)
+        metadata["model_loading"] = model_loading_metadata(generator.model)
+        run_metadata_path.write_text(
+            json.dumps(metadata, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
         write_run_manifest(
             manifest_path,
             config_for_hash,

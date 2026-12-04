@@ -21,14 +21,21 @@ from uncertainty.hidden_states.checkpoint import (
     mean_rows,
     open_memmap,
 )
-from uncertainty.models import load_quantized_causal_lm
+from uncertainty.models import (
+    load_causal_lm,
+    model_loading_identity,
+    model_loading_metadata,
+    model_loading_options_from_generation,
+)
+from uncertainty.utils.provenance import sha256_file
 
 
 def load_model(
     model_dir: str | Path | None = None,
+    **loading_options: Any,
 ) -> tuple[TokenizerProtocol, CausalModelProtocol]:
-    """Load the quantized model from a CLI path or ``UNCERTAINTY_MODEL_DIR``."""
-    tokenizer, model, _ = load_quantized_causal_lm(model_dir)
+    """Load a model from a CLI path or ``UNCERTAINTY_MODEL_DIR``."""
+    tokenizer, model, _ = load_causal_lm(model_dir, **loading_options)
     return tokenizer, model
 
 
@@ -141,8 +148,8 @@ def write_report(
         f"- Hidden-state index convention: {metadata['layer_index_convention']}",
         f"- Hidden dimension: {metadata['hidden_size']}",
         f"- Inference batch size: {metadata['batch_size']}",
-        "- Hidden states were moved to CPU after each answer and written directly "
-        "to disk-backed float16 memory maps.",
+        "- Hidden states were converted to float32 and written directly to "
+        "disk-backed memory maps to avoid float16 overflow.",
         f"- Completed questions: {metadata['num_questions']}",
         "",
         "## Descriptive observations",
@@ -160,8 +167,8 @@ def write_report(
         "",
         "Boundary-crossing tokens are retained for consistency with previous "
         "teacher-forced extraction and therefore are not exact character-level "
-        "answer-only states. Four-bit quantization and saved-answer teacher forcing "
-        "remain part of the measurement. The next experiment should evaluate "
+        "answer-only states. The selected quantization and compute dtype are "
+        "recorded from the model loader. The next experiment should evaluate "
         "layer-wise probes using question-level cross-validation, with all answer "
         "representations grouped within each question split.",
     ]
@@ -209,8 +216,11 @@ def main(argv: list[str] | None = None) -> None:
         raise ValueError("--model-name must be a non-empty name, not a path")
     output_dir = base_output_dir / model_name / "predictor"
     output_dir.mkdir(parents=True, exist_ok=True)
-    tokenizer, model = load_model(model_dir)
+    loading_options = model_loading_options_from_generation(generation_data)
+    tokenizer, model = load_model(model_dir, **loading_options)
     model_config = model.config
+    loading_metadata = model_loading_metadata(model)
+    model_revision = getattr(model_config, "_commit_hash", None)
     layer_count = getattr(model_config, "num_hidden_layers", None)
     if layer_count is None:
         layer_count = getattr(model_config, "n_layer", None)
@@ -233,15 +243,14 @@ def main(argv: list[str] | None = None) -> None:
         hidden_size,
     )
     run_config = {
-        "generation_file": str(args.generation_file.resolve()),
-        "generation_file_size": args.generation_file.stat().st_size,
-        "generation_file_mtime_ns": args.generation_file.stat().st_mtime_ns,
-        "correctness_file": str(correctness_path.resolve()),
-        "model_dir": str(model_dir),
+        "generation_file_sha256": sha256_file(args.generation_file),
+        "correctness_file_sha256": sha256_file(correctness_path),
         "model_name": model_name,
+        "model_revision": model_revision,
+        "model_loading": model_loading_identity(model),
         "answer_counts": response_counts,
         "answer_feature_shape": feature_shape,
-        "answer_feature_dtype": "float16",
+        "answer_feature_dtype": "float32",
     }
     checkpoint = QuestionCheckpoint(
         output_dir / "checkpoint.json", question_ids, run_config, args.resume
@@ -270,7 +279,7 @@ def main(argv: list[str] | None = None) -> None:
                 f"--output-dir: {existing}"
             )
     feature_array = open_memmap(
-        feature_path, feature_shape, np.float16, checkpoint.resuming_existing_state
+        feature_path, feature_shape, np.float32, checkpoint.resuming_existing_state
     )
     question_features = open_memmap(
         question_feature_path,
@@ -306,10 +315,8 @@ def main(argv: list[str] | None = None) -> None:
         "correctness_file": str(correctness_path),
         "model_path": str(model_dir),
         "model": model_name,
-        "model_revision": getattr(model_config, "_commit_hash", None),
-        "quantization": "4-bit NF4 with double quantization",
-        "compute_dtype": "float16",
-        "device_map": "auto",
+        "model_revision": model_revision,
+        **loading_metadata,
         "tokenizer_call": "add_special_tokens=True, return_offsets_mapping=True",
         "prompt_format": "saved few-shot prompt plus Question/Answer raw text",
         "answer_boundary": (
@@ -333,9 +340,10 @@ def main(argv: list[str] | None = None) -> None:
             "hidden_dimension",
         ],
         "layer_index_convention": (
-            "index 0 is the token embedding output; subsequent indices are "
-            "outputs of model layers in order; the final returned index is the "
-            "output of the final model layer"
+            "indices refer to the hidden_states tuple returned by the model: "
+            "index 0 is the embedding output and subsequent indices are "
+            "architecture-specific layer outputs; final normalization behavior "
+            "is model-family and Transformers-version specific"
         ),
         "question_aggregation": (
             "unweighted mean of all available answer-level feature vectors per question"

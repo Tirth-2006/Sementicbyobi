@@ -105,13 +105,15 @@ The reported token-entropy score is the **question-level mean of the ten answer-
 
 ### 3. Hidden-state representations
 
-The original hidden-state extraction stores 29 hidden-state indices and four pooling strategies (`first`, `last`, `mean`, `max`). The indices are:
+The historical Qwen3-1.7B hidden-state extraction stores 29 hidden-state indices and four pooling strategies (`first`, `last`, `mean`, `max`). For that model and Transformers output:
 
 - Index 0: embedding output.
 - Indices 1-27: decoder-block outputs 1-27.
-- Index 28: final RMSNorm-normalized output.
+- Index 28: final RMSNorm-normalized output. This is specific to the recorded Qwen3-1.7B model output and must not be assumed for another architecture.
 
-The hidden dimension is 2,048. The per-answer tensor has shape `(1000, 29, 4, 2048)` and was stored as float16. Ten answer representations are averaged in float32 to create the question-level tensor with shape `(100, 29, 4, 2048)`.
+The hidden dimension is 2,048. The historical per-answer tensor has shape `(1000, 29, 4, 2048)` and was stored as float16. New predictor-state extractions store features as float32 to avoid overflow when converting large hidden-state values. Ten answer representations are averaged in float32 to create the question-level tensor with shape `(100, 29, 4, 2048)`.
+
+For cross-model post-token comparisons, select relative depth rather than reusing a fixed layer number. The extractor accepts `--hidden-state-depth 50%`, `--hidden-state-depth 75%`, or `--hidden-state-depth last`; these resolve against each model's transformer-layer count and use separate output directories.
 
 Two token alignments were investigated separately:
 

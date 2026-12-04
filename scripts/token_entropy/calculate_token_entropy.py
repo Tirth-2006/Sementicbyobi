@@ -7,12 +7,18 @@ from typing import Any
 
 import torch
 
-from uncertainty.models import load_quantized_causal_lm
+from uncertainty.models import (
+    load_causal_lm,
+    model_loading_identity,
+    model_loading_metadata,
+    model_loading_options_from_generation,
+)
 from uncertainty.hidden_states.checkpoint import QuestionCheckpoint
 from uncertainty.token_uncertainty.predictive_entropy import (
     build_prompt,
     score_entropy,
 )
+from uncertainty.utils.provenance import sha256_file
 
 
 def load_json(path: Path) -> dict[str, Any]:
@@ -114,7 +120,9 @@ def main(argv: list[str] | None = None) -> None:
         raise ValueError("Generation metadata lacks few_shot_prompt")
 
     model_dir = args.model_dir
-    tokenizer, model, model_dir = load_quantized_causal_lm(model_dir)
+    loading_options = model_loading_options_from_generation(generation_data)
+    tokenizer, model, model_dir = load_causal_lm(model_dir, **loading_options)
+    loading_metadata = model_loading_metadata(model)
     output_json.parent.mkdir(parents=True, exist_ok=True)
     question_output_dir = output_json.parent / (
         output_json.stem + ".questions"
@@ -122,19 +130,13 @@ def main(argv: list[str] | None = None) -> None:
     question_output_dir.mkdir(parents=True, exist_ok=True)
     question_ids = sorted(generations)
     run_config = {
-        "input": str(args.input.resolve()),
-        "input_size": args.input.stat().st_size,
-        "input_mtime_ns": args.input.stat().st_mtime_ns,
-        "scores": str(scores_path.resolve()),
-        "scores_size": scores_path.stat().st_size,
-        "scores_mtime_ns": scores_path.stat().st_mtime_ns,
-        "correctness": str(correctness_path.resolve()),
-        "correctness_size": correctness_path.stat().st_size,
-        "correctness_mtime_ns": correctness_path.stat().st_mtime_ns,
-        "boundary_audit": str(boundary_path.resolve()),
-        "boundary_size": boundary_path.stat().st_size,
-        "boundary_mtime_ns": boundary_path.stat().st_mtime_ns,
-        "model_dir": str(model_dir),
+        "input_sha256": sha256_file(args.input),
+        "scores_sha256": sha256_file(scores_path),
+        "correctness_sha256": sha256_file(correctness_path),
+        "boundary_audit_sha256": sha256_file(boundary_path),
+        "model_name": model_dir.name,
+        "model_revision": getattr(model.config, "_commit_hash", None),
+        "model_loading": model_loading_identity(model),
     }
     checkpoint = QuestionCheckpoint(
         output_json.with_name(output_json.name + ".checkpoint.json"),
@@ -253,10 +255,8 @@ def main(argv: list[str] | None = None) -> None:
         "model_dir": str(model_dir),
         "model": model_dir.name,
         "model_path": str(model_dir.resolve()),
-        "model_revision": "unavailable",
-        "quantization": "4-bit NF4 with double quantization",
-        "compute_dtype": "float16",
-        "device_map": "auto",
+        "model_revision": getattr(model.config, "_commit_hash", None),
+        **loading_metadata,
         "tokenizer_call": "add_special_tokens=True, return_offsets_mapping=True",
         "probability_convention": "raw model softmax; no temperature/top-k/top-p filtering",
         "entropy_formula": "H = -sum(exp(log_softmax(z)) * log_softmax(z))",
@@ -344,8 +344,10 @@ def main(argv: list[str] | None = None) -> None:
         "## Method",
         "",
         "Each saved high-temperature answer was rescored with teacher forcing "
-        f"using the local {model_dir.name} model in 4-bit NF4 quantization with "
-        "float16 compute. For answer token position `p`, logits at `p-1` "
+        f"using the local {model_dir.name} model with "
+        f"{loading_metadata['quantization']} and "
+        f"{loading_metadata['compute_dtype']} compute. For answer token "
+        "position `p`, logits at `p-1` "
         "were used because a causal language model's position `p-1` predicts "
         "token `p`. Entropy was calculated from the full raw softmax "
         "distribution in natural-log units.",
@@ -377,7 +379,7 @@ def main(argv: list[str] | None = None) -> None:
         "## Limitations",
         "",
         "These are raw model-softmax entropies, not the top-k/top-p-filtered "
-        "sampling distribution used during generation. Four-bit quantization "
+        "sampling distribution used during generation. Quantization "
         "and reconstructed-text scoring introduce approximation. Boundary "
         "crossing is retained for consistency with the existing scorer, so "
         "these are not exact character-level answer-only entropies. EOS "

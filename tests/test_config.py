@@ -60,6 +60,20 @@ def test_model_config_resolves_through_env(monkeypatch, model_dir):
     assert ModelConfig().resolved_model_dir() == model_dir
 
 
+@pytest.mark.parametrize("quantization", ["none", "8bit", "4bit", "4bit_nf4_double"])
+def test_model_config_accepts_supported_load_modes(quantization):
+    config = ModelConfig(quantization=quantization, compute_dtype="bfloat16")
+    assert config.quantization == quantization
+    assert config.compute_dtype == "bfloat16"
+
+
+def test_model_config_rejects_unknown_load_modes():
+    with pytest.raises(ValueError, match="quantization"):
+        ModelConfig(quantization="2bit")
+    with pytest.raises(ValueError, match="compute_dtype"):
+        ModelConfig(compute_dtype="bf16")
+
+
 def test_default_config_values_match_documented_setup(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)  # ExperimentConfig creates its output dir
     config = get_default_config()

@@ -1,7 +1,10 @@
 import math
+import json
+import shutil
 
 import pytest
 
+from scripts.semantic import evaluate_semantic_entropy
 from uncertainty.semantic.clustering import (
     ENTAILMENT_THRESHOLD,
     cluster_answers,
@@ -137,3 +140,108 @@ def test_cluster_answers_is_order_dependent():
     first, _ = cluster_answers(nli, "q", ["a", "b", "c"])
     second, _ = cluster_answers(nli, "q", ["a", "c", "b"])
     assert first != second  # documented limitation of greedy clustering
+
+
+def test_checkpointed_semantic_resume_preserves_provenance_and_is_portable(
+    tmp_path, monkeypatch
+):
+    class FakeNLI:
+        entailment_label_index = 1
+
+        def __call__(self, _premise, **_kwargs):
+            return [{"label": "entailment", "score": 0.99}]
+
+    nli = FakeNLI()
+    load_calls = []
+    monkeypatch.setattr(
+        evaluate_semantic_entropy,
+        "load_nli_pipeline",
+        lambda _name: load_calls.append(_name) or nli,
+    )
+    generation_data = {
+        "generations": {
+            "q1": {
+                "question": "Question?",
+                "reference_answers": ["answer"],
+                "high_temp_generations": {
+                    "responses": [{"response": "answer"}, {"response": "same"}]
+                },
+            }
+        }
+    }
+    original_input = tmp_path / "first" / "generated.json"
+    original_input.parent.mkdir()
+    original_input.write_text(json.dumps(generation_data), encoding="utf-8")
+    copied_input = tmp_path / "copied" / "generated.json"
+    copied_input.parent.mkdir()
+    shutil.copyfile(original_input, copied_input)
+    output = tmp_path / "clusters.json"
+
+    assert evaluate_semantic_entropy.evaluate_dataset_checkpointed(
+        original_input, output, "test-nli", False
+    ) == 1
+    assert evaluate_semantic_entropy.evaluate_dataset_checkpointed(
+        copied_input, output, "test-nli", True
+    ) == 1
+    saved = json.loads(output.read_text(encoding="utf-8"))
+    assert saved["metadata"]["entailment_label_index"] == 1
+    assert saved["metadata"]["implementation_sha256"]
+    run_metadata = json.loads(
+        output.with_name(output.name + ".run_metadata.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert run_metadata["entailment_label_index"] == 1
+    assert run_metadata["implementation_sha256"]
+    assert load_calls == ["test-nli"]
+
+    direct = evaluate_semantic_entropy.evaluate_dataset(
+        nli, generation_data, copied_input, "test-nli"
+    )
+    assert direct["questions"] == saved["questions"]
+
+
+def test_semantic_resume_rejects_changed_implementation_fingerprint(
+    tmp_path, monkeypatch
+):
+    class FakeNLI:
+        entailment_label_index = 1
+
+        def __call__(self, _premise, **_kwargs):
+            return [{"label": "entailment", "score": 0.99}]
+
+    nli = FakeNLI()
+    monkeypatch.setattr(
+        evaluate_semantic_entropy, "load_nli_pipeline", lambda _name: nli
+    )
+    monkeypatch.setattr(
+        evaluate_semantic_entropy, "_implementation_fingerprint", lambda: "version-1"
+    )
+    source = tmp_path / "generated.json"
+    source.write_text(
+        json.dumps(
+            {
+                "generations": {
+                    "q1": {
+                        "question": "Question?",
+                        "high_temp_generations": {
+                            "responses": [{"response": "answer"}]
+                        },
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    output = tmp_path / "clusters.json"
+    evaluate_semantic_entropy.evaluate_dataset_checkpointed(
+        source, output, "test-nli", False
+    )
+
+    monkeypatch.setattr(
+        evaluate_semantic_entropy, "_implementation_fingerprint", lambda: "version-2"
+    )
+    with pytest.raises(ValueError, match="do not match"):
+        evaluate_semantic_entropy.evaluate_dataset_checkpointed(
+            source, output, "test-nli", True
+        )

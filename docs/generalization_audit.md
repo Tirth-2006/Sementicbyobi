@@ -83,8 +83,8 @@ require model downloads/local model weights and external runtime resources.
    explicitly and need implementation and a decision on their prompt/data
    handling.
 3. **Model scope/revisions:** The pipeline supports local Transformers
-   causal-LM models compatible with the extraction/generation APIs and the
-   configured 4-bit NF4 double-quantization path. A revision cannot be recorded
-   for an arbitrary local directory unless supplied or discoverable; decide
-   whether runs should require a pinned revision or support additional model
-   loading/quantization modes.
+   causal-LM models compatible with the extraction/generation APIs, with
+   unquantized, 8-bit, 4-bit, and 4-bit NF4 double-quantized loading plus
+   float16, bfloat16, or float32 compute dtypes. A revision cannot be recorded
+   for an arbitrary local directory unless supplied or discoverable; model
+   names remain the fallback identity for local checkpoints.

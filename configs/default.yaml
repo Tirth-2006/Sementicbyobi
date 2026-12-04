@@ -1,6 +1,7 @@
 model:
   name: local-causal-lm
   quantization: 4bit_nf4_double
+  compute_dtype: float16
   device_map: auto
   # model_dir is intentionally not set here: export UNCERTAINTY_MODEL_DIR
   # (path to a local Hugging Face causal-LM directory containing config.json).

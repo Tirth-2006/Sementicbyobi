@@ -250,9 +250,18 @@ def test_extractors_checkpoint_each_question_and_resume(tmp_path, monkeypatch):
     fake_model = SimpleNamespace(
         config=SimpleNamespace(
             num_hidden_layers=2, hidden_size=5, _commit_hash="mock-revision"
-        )
+        ),
+        _uncertainty_load_metadata={
+            "quantization": "4bit_nf4_double",
+            "compute_dtype": "float16",
+            "device_map": "auto",
+        },
     )
-    monkeypatch.setattr(predictor, "load_model", lambda model_dir: (object(), fake_model))
+    monkeypatch.setattr(
+        predictor,
+        "load_model",
+        lambda model_dir, **_kwargs: (object(), fake_model),
+    )
     monkeypatch.setattr(
         predictor,
         "extract_record",

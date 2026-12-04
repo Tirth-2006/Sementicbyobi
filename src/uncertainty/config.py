@@ -67,13 +67,23 @@ class ModelConfig:
     model_name: str = "local-causal-lm"
     model_dir: Optional[str] = None
     quantization: str = "4bit_nf4_double"
+    compute_dtype: str = "float16"
     device_map: str = "auto"
     revision: Optional[str] = None
 
     def __post_init__(self):
-        if self.quantization not in {"4bit", "4bit_nf4_double"}:
+        if self.quantization not in {
+            "none",
+            "8bit",
+            "4bit",
+            "4bit_nf4_double",
+        }:
             raise ValueError(
-                "Only 4-bit NF4 with double quantization is currently supported"
+                "quantization must be one of: none, 8bit, 4bit, 4bit_nf4_double"
+            )
+        if self.compute_dtype not in {"float16", "bfloat16", "float32"}:
+            raise ValueError(
+                "compute_dtype must be one of: float16, bfloat16, float32"
             )
 
     def resolved_model_dir(self) -> Path:

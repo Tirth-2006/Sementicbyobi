@@ -5,7 +5,7 @@ import logging
 import torch
 
 from ..config import ModelConfig, GenerationConfig
-from ..models import load_quantized_causal_lm
+from ..models import load_causal_lm
 from .sampling import resolve_sampling_kwargs
 
 logging.basicConfig(level=logging.INFO)
@@ -37,13 +37,19 @@ class CausalLMGenerator:
             raise RuntimeError("CUDA is unavailable. Check PyTorch installation.")
 
         logger.info(f"GPU: {torch.cuda.get_device_name(0)}")
-        logger.info(f"Loading {self.config.model_name} (4-bit NF4) from local files...")
+        logger.info(
+            "Loading %s (%s, %s) from local files...",
+            self.config.model_name,
+            self.config.quantization,
+            self.config.compute_dtype,
+        )
 
-        # Single shared loader: same quantization settings for every script.
-        self.tokenizer, self.model, _ = load_quantized_causal_lm(
+        self.tokenizer, self.model, _ = load_causal_lm(
             self.config.resolved_model_dir(),
             device_map=self.config.device_map,
             revision=self.config.revision,
+            quantization=self.config.quantization,
+            compute_dtype=self.config.compute_dtype,
         )
         logger.info("Model loaded successfully.")
 

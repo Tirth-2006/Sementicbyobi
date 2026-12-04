@@ -26,7 +26,22 @@ export UNCERTAINTY_MODEL_DIR=/path/to/local-causal-lm
 
 All model-loading scripts go through `uncertainty.models`, which raises a clear error when the
 variable is unset or the directory lacks `config.json`. Pass `--model-dir` to select a different
-local model without changing the environment variable.
+local model without changing the environment variable. Configure `model.quantization` as
+`none`, `8bit`, `4bit`, or `4bit_nf4_double`, and `model.compute_dtype` as `float16`,
+`bfloat16`, or `float32`. For example, an unquantized cloud run can use:
+
+```yaml
+model:
+  name: model-a
+  quantization: none
+  compute_dtype: bfloat16
+  device_map: auto
+```
+
+Save that configuration and pass it with `--config` to `scripts.data.generate_data`.
+Use `float16` if the rented GPU does not support BF16. Generation metadata records the effective
+loader settings, and answer-scoring/hidden-state stages inherit those settings from the generation
+artifact. Quantized modes require bitsandbytes; `none` does not.
 
 The hidden-state extractors accept arbitrary question counts and local model directories. Each
 model writes to a separate directory, and answer/question tensors are `.npy` memory maps rather
@@ -51,7 +66,12 @@ python -m scripts.hidden_states.evaluate_post_token_hidden_state_dispersion `
 If extraction is interrupted, rerun the same command with `--resume`. A checkpoint records the
 sorted question-ID order and run settings; mismatched inputs or model settings are rejected. Use a
 different `--model-name` for each model to keep outputs and checkpoints separate. The post-token
-extractor defaults to the model's final hidden state; `--hidden-state-index` selects another index.
+extractor defaults to the model's final returned hidden state; `--hidden-state-index` selects an
+absolute returned-state index. For model-size-independent comparisons, use
+`--hidden-state-depth 50%`, `--hidden-state-depth 75%`, or `--hidden-state-depth last`; each depth
+is written to a separate output directory. Relative depths map to the nearest layer index, with
+index 0 reserved for the embedding output. Final normalization behavior remains architecture and
+Transformers-version specific.
 The predictive evaluator accepts the resulting `.npy` files and can be pointed at model-specific
 artifacts:
 
@@ -168,7 +188,7 @@ The reported analysis reads these files from `data/generated/` (prefix
 | `<prefix>_low_temp_correctness.json` | `scripts/evaluation/evaluate_low_temp_correctness.py` | binary target |
 | `<prefix>_teacher_forced_scores.json` | `scripts/token_entropy/score_teacher_forced.py` | |
 | `<prefix>_token_entropy*.{json,csv}` | `scripts/token_entropy/calculate_token_entropy.py` | |
-| `<prefix>_hidden_state*.npy` | `scripts/hidden_states/extract_hidden_state_features.py` | disk-backed float16/float32 memory maps |
+| `<prefix>_hidden_state*.npy` | `scripts/hidden_states/extract_hidden_state_features.py` | Historical artifacts may be float16; new extractions use disk-backed float32 maps |
 
 Large JSON/NPZ/model files are intentionally kept out of default Git history. If you publish them
 (e.g. a GitHub Release or Hugging Face dataset), record their SHA-256 here.
