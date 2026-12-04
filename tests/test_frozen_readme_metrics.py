@@ -23,11 +23,12 @@ def test_frozen_qwen_pipeline_matches_readme_metrics(
         "clusters": BASELINE_DIR / f"{BASELINE_PREFIX}_clusters.json",
     }
     required_inputs = [semantic_input, *token_inputs.values()]
-    if "UNCERTAINTY_BASELINE_DIR" not in os.environ and not BASELINE_DIR.exists():
-        pytest.skip(
-            "Set UNCERTAINTY_BASELINE_DIR to run the external frozen-data regression"
-        )
     missing = [str(path) for path in required_inputs if not path.is_file()]
+    if "UNCERTAINTY_BASELINE_DIR" not in os.environ and missing:
+        pytest.skip(
+            "Frozen post-generation artifacts are not present in this checkout; "
+            "set UNCERTAINTY_BASELINE_DIR to run this regression"
+        )
     assert not missing, (
         "The frozen 100-question regression requires the post-generation "
         f"artifacts; missing: {', '.join(missing)}"
