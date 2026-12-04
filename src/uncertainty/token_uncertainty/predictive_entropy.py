@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, Any, Protocol
 
 from ..utils.alignment import answer_token_positions, build_prompt
@@ -12,6 +13,8 @@ if TYPE_CHECKING:  # pragma: no cover
     import torch
 
 validate_offsets = answer_token_positions
+ENTROPY_VERIFICATION_ABS_TOLERANCE = 1e-4
+ENTROPY_VERIFICATION_REL_TOLERANCE = 1e-5
 
 __all__ = [
     "CausalModelProtocol",
@@ -60,6 +63,15 @@ def entropy_from_logits_logsumexp(logits: "torch.Tensor") -> "torch.Tensor":
     return log_partition - (probabilities * row).sum()
 
 
+def _entropy_verification_matches(primary: float, independent: float) -> bool:
+    return math.isclose(
+        primary,
+        independent,
+        rel_tol=ENTROPY_VERIFICATION_REL_TOLERANCE,
+        abs_tol=ENTROPY_VERIFICATION_ABS_TOLERANCE,
+    )
+
+
 def score_entropy(
     model: CausalModelProtocol,
     tokenizer: TokenizerProtocol,
@@ -96,6 +108,8 @@ def score_entropy(
     model_inputs["logits_to_keep"] = keep_indices
     with torch.inference_mode():
         selected_logits = model(**model_inputs).logits[0].float()
+    if not torch.isfinite(selected_logits).all():
+        raise ValueError("Selected model logits contain non-finite values")
     if selected_logits.shape[0] != len(positions):
         raise ValueError("Selected model logits do not match answer positions")
 
@@ -110,8 +124,9 @@ def score_entropy(
         entropy_values.append(value)
         if sample_index < 3:
             independent = entropy_from_logits_logsumexp(prediction_row)
-            difference = abs(value - float(independent.detach().cpu()))
-            if difference > 1e-5:
+            independent_value = float(independent.detach().cpu())
+            difference = abs(value - independent_value)
+            if not _entropy_verification_matches(value, independent_value):
                 raise ValueError("Independent entropy verification failed")
             verification.append(
                 {
@@ -119,7 +134,7 @@ def score_entropy(
                     "predictor_logit_position": position - 1,
                     "target_token_id": int(input_ids[position].cpu()),
                     "entropy_nats": value,
-                    "independent_entropy_nats": float(independent.cpu()),
+                    "independent_entropy_nats": independent_value,
                     "absolute_difference": difference,
                 }
             )

@@ -1,6 +1,6 @@
 """Shared local-model loading for all model-backed scripts.
 
-Every script that needs Qwen3 goes through this module, so the model location
+Every model-backed script goes through this module, so the model location
 comes from one place: the ``model_dir`` argument or the
 ``UNCERTAINTY_MODEL_DIR`` environment variable (see :mod:`uncertainty.config`).
 Heavy imports (``torch``/``transformers``) happen only when a loader is called.
@@ -25,6 +25,7 @@ def load_tokenizer(model_dir: str | os.PathLike | None = None) -> Any:
 def load_quantized_causal_lm(
     model_dir: str | os.PathLike | None = None,
     device_map: str | dict[str, Any] = "auto",
+    revision: str | None = None,
 ) -> tuple[Any, Any, Path]:
     """Load tokenizer and 4-bit NF4 (double-quant, FP16 compute) causal LM.
 
@@ -43,13 +44,16 @@ def load_quantized_causal_lm(
         bnb_4bit_compute_dtype=torch.float16,
         bnb_4bit_use_double_quant=True,
     )
-    tokenizer = AutoTokenizer.from_pretrained(str(path), local_files_only=True)
+    tokenizer = AutoTokenizer.from_pretrained(
+        str(path), local_files_only=True, revision=revision
+    )
     model = AutoModelForCausalLM.from_pretrained(
         str(path),
         quantization_config=quant_config,
         device_map=device_map,
         torch_dtype=torch.float16,
         local_files_only=True,
+        revision=revision,
     )
     model.eval()
     return tokenizer, model, path

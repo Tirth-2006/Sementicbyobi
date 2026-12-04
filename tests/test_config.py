@@ -1,12 +1,15 @@
 import dataclasses
+from pathlib import Path
 
 import pytest
 
 from uncertainty.config import (
+    DEFAULT_CONFIG_PATH,
     MODEL_DIR_ENV_VAR,
     ExperimentConfig,
     ModelConfig,
     get_default_config,
+    load_yaml_config,
     resolve_model_dir,
 )
 
@@ -65,6 +68,37 @@ def test_default_config_values_match_documented_setup(tmp_path, monkeypatch):
     assert config.generation.num_generations == 10
     assert config.data.num_questions == 100
     assert config.data.num_few_shot == 5
+    assert config.data.nested_sample_prefix_size == 100
+    settings = load_yaml_config(DEFAULT_CONFIG_PATH)["evaluation"]
+    assert (settings["outer_folds"], settings["inner_folds"]) == (5, 5)
+    assert settings["outer_repeats"] == 5
+
+
+@pytest.mark.parametrize(
+    ("filename", "num_questions", "folds", "repeats"),
+    [
+        ("qwen3_triviaqa.yaml", 100, 2, 1),
+        ("hidden_state_probes.yaml", 100, 5, 5),
+    ],
+)
+def test_experiment_presets_load_with_intended_cv(
+    filename, num_questions, folds, repeats, tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    preset_path = (
+        Path(__file__).resolve().parents[1]
+        / "configs"
+        / "experiments"
+        / filename
+    )
+    config = ExperimentConfig.load(str(preset_path))
+    settings = load_yaml_config(preset_path)["evaluation"]
+
+    assert config.data.num_questions == num_questions
+    assert settings["outer_folds"] == settings["inner_folds"] == folds
+    assert settings["outer_repeats"] == repeats
+    if filename == "hidden_state_probes.yaml":
+        assert load_yaml_config(preset_path)["hidden_states"]["index"] == -1
 
 
 def test_config_round_trip_has_no_absolute_user_paths(tmp_path, monkeypatch):
@@ -76,3 +110,29 @@ def test_config_round_trip_has_no_absolute_user_paths(tmp_path, monkeypatch):
     assert dataclasses.asdict(loaded.model) == dataclasses.asdict(config.model)
     text = path.read_text()
     assert "Users" not in text and "C:\\\\" not in text
+
+
+def test_shared_yaml_config_loads_experiment_parameters(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    config_path = tmp_path / "custom.yaml"
+    config_path.write_text(
+        "model:\n"
+        "  name: custom-model\n"
+        "generation:\n"
+        "  num_generations: 3\n"
+        "data:\n"
+        "  dataset: trivia_qa\n"
+        "  num_questions: 7\n"
+        "  few_shot_examples: 2\n"
+        "  random_seed: 123\n",
+        encoding="utf-8",
+    )
+
+    config = ExperimentConfig.load(str(config_path))
+
+    assert config.model.model_name == "custom-model"
+    assert config.generation.num_generations == 3
+    assert config.data.dataset_name == "trivia_qa"
+    assert config.data.num_questions == 7
+    assert config.data.num_few_shot == 2
+    assert config.data.random_seed == 123

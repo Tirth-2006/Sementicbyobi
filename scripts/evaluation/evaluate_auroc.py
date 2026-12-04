@@ -1,5 +1,6 @@
 """Evaluate semantic entropy as a predictor of low-temperature correctness."""
 import csv
+import argparse
 import json
 import math
 from pathlib import Path
@@ -8,16 +9,8 @@ from typing import Any, List, Tuple
 import numpy as np
 from sklearn.metrics import roc_auc_score
 
+from uncertainty.config import DEFAULT_CONFIG_PATH, load_yaml_config
 
-INPUT_PATH = Path(
-    "data/generated/trivia_qa_qwen3_20261024_162539_auroc_dataset.csv"
-)
-OUTPUT_PATH = Path(
-    "data/generated/trivia_qa_qwen3_20261024_162539_auroc_results.json"
-)
-EXPECTED_ROWS = 100
-BOOTSTRAP_RESAMPLES = 20_000
-RANDOM_SEED = 20261031
 REQUIRED_COLUMNS = {"question_id", "entropy_nats", "correct"}
 
 
@@ -31,8 +24,8 @@ def load_observations(path: Path) -> Tuple[np.ndarray, np.ndarray]:
             )
         rows = list(reader)
 
-    if len(rows) != EXPECTED_ROWS:
-        raise ValueError(f"Expected {EXPECTED_ROWS} rows, found {len(rows)}")
+    if not rows:
+        raise ValueError("CSV must contain at least one observation")
 
     question_ids: List[str] = []
     entropy_values: List[float] = []
@@ -78,13 +71,16 @@ def load_observations(path: Path) -> Tuple[np.ndarray, np.ndarray]:
 def bootstrap_auroc(
     targets: np.ndarray,
     scores: np.ndarray,
+    *,
+    resamples: int,
+    seed: int,
 ) -> Tuple[List[float], int, int]:
     """Calculate a percentile bootstrap interval from question-level resamples."""
-    rng = np.random.default_rng(RANDOM_SEED)
+    rng = np.random.default_rng(seed)
     estimates: List[float] = []
     invalid_resamples = 0
 
-    for _ in range(BOOTSTRAP_RESAMPLES):
+    for _ in range(resamples):
         indices = rng.integers(0, len(targets), size=len(targets))
         bootstrap_targets = targets[indices]
         if np.unique(bootstrap_targets).size != 2:
@@ -102,17 +98,43 @@ def bootstrap_auroc(
     return [float(lower), float(upper)], valid_resamples, invalid_resamples
 
 
-def main() -> None:
-    entropy, correct = load_observations(INPUT_PATH)
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--input", type=Path, required=True)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH)
+    args = parser.parse_args(argv)
+    try:
+        config = load_yaml_config(args.config)
+        settings = config.get("evaluation", {})
+    except (OSError, ValueError) as error:
+        parser.error(f"Could not load configuration {args.config}: {error}")
+    if not isinstance(settings, dict):
+        parser.error("Configuration section 'evaluation' must be an object")
+    bootstrap_resamples = settings.get("metric_bootstrap_resamples")
+    random_seed = settings.get("metric_random_seed")
+    if (
+        type(bootstrap_resamples) is not int
+        or bootstrap_resamples < 1
+        or type(random_seed) is not int
+    ):
+        parser.error("Configured bootstrap count and seed must be positive integers")
+    output_path = args.output or args.input.with_name(
+        f"{args.input.stem.removesuffix('_auroc_dataset')}_auroc_results.json"
+    )
+    entropy, correct = load_observations(args.input)
     scores = -entropy
     auroc = float(roc_auc_score(correct, scores))
     confidence_interval, valid_resamples, invalid_resamples = bootstrap_auroc(
-        correct, scores
+        correct,
+        scores,
+        resamples=bootstrap_resamples,
+        seed=random_seed,
     )
 
     correct_count = int(correct.sum())
     results: dict[str, Any] = {
-        "input_csv": str(INPUT_PATH),
+        "input_csv": str(args.input),
         "n_questions": len(correct),
         "correct_answers": correct_count,
         "incorrect_answers": len(correct) - correct_count,
@@ -121,16 +143,16 @@ def main() -> None:
         "auroc": auroc,
         "bootstrap": {
             "method": "question_level_percentile_bootstrap",
-            "resamples_requested": BOOTSTRAP_RESAMPLES,
-            "random_seed": RANDOM_SEED,
+            "resamples_requested": bootstrap_resamples,
+            "random_seed": random_seed,
             "confidence_interval_95": confidence_interval,
             "valid_resamples": valid_resamples,
             "invalid_resamples": invalid_resamples,
         },
     }
 
-    OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with OUTPUT_PATH.open("w", encoding="utf-8") as output_file:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open("w", encoding="utf-8") as output_file:
         json.dump(results, output_file, indent=2)
         output_file.write("\n")
 
@@ -144,7 +166,7 @@ def main() -> None:
     )
     print(f"Valid bootstrap resamples: {valid_resamples}")
     print(f"Invalid bootstrap resamples: {invalid_resamples}")
-    print(f"Saved results to: {OUTPUT_PATH}")
+    print(f"Saved results to: {output_path}")
 
 
 if __name__ == "__main__":

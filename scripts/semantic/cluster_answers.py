@@ -16,10 +16,6 @@ from uncertainty.semantic.clustering import (
 )
 from uncertainty.semantic.semantic_entropy import calculate_entropy
 
-DEFAULT_INPUT = Path("data/generated/trivia_qa_qwen3_20261024_162539.json")
-DEFAULT_QUESTION_ID = "bb_6487"
-
-
 def print_selected_comparisons(
     answers: List[str],
     comparisons: List[PairComparison],
@@ -55,12 +51,12 @@ def main() -> None:
     parser.add_argument(
         "--input",
         type=Path,
-        default=DEFAULT_INPUT,
+        required=True,
         help="Generated JSON file",
     )
     parser.add_argument(
         "--question-id",
-        default=DEFAULT_QUESTION_ID,
+        required=True,
         help="Question ID to inspect",
     )
     args = parser.parse_args()

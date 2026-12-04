@@ -20,6 +20,21 @@ def test_alignment_matches_validate_offsets_alias():
     assert validate_offsets is answer_token_positions
 
 
+@pytest.mark.parametrize(
+    ("offsets", "token_ids", "expected_position"),
+    [
+        ([(0, 0), (0, 3), (3, 4), (4, 7)], [0, 1, 2, 3], 2),
+        ([(0, 3), (3, 4), (4, 7)], [1, 2, 3], 1),
+    ],
+)
+def test_first_answer_predictor_position_with_and_without_bos(
+    offsets, token_ids, expected_position
+):
+    positions = answer_token_positions(offsets, 3, 4, token_ids)
+    assert positions[0] == expected_position
+    assert positions[0] - 1 >= 0
+
+
 def test_log_normalize_sums_to_one_and_is_stable():
     weights = log_normalize([-1000.0, -1001.0, -1002.0])  # would underflow naively
     assert math.isclose(sum(weights), 1.0, rel_tol=1e-12)
@@ -78,3 +93,38 @@ def test_entropy_from_logits_uniform_and_peaked():
     assert float(entropy_from_logits(row + 100.0)) == pytest.approx(
         float(entropy_from_logits(row)), abs=1e-4
     )
+
+
+def test_entropy_verification_tolerates_fp32_reduction_error():
+    from uncertainty.token_uncertainty.predictive_entropy import (
+        _entropy_verification_matches,
+    )
+
+    assert _entropy_verification_matches(0.1, 0.1000646)
+    assert not _entropy_verification_matches(0.1, 0.100101)
+
+
+def test_score_entropy_rejects_non_finite_logits():
+    torch = pytest.importorskip("torch")
+    from uncertainty.token_uncertainty.predictive_entropy import score_entropy
+
+    class FakeTokenizer:
+        def __call__(self, _text, **_kwargs):
+            return {
+                "input_ids": torch.tensor([[1, 2]]),
+                "offset_mapping": torch.tensor([[[0, 2], [2, 3]]]),
+            }
+
+    class FakeModel:
+        def parameters(self):
+            return iter((torch.empty(0),))
+
+        def __call__(self, **_kwargs):
+            return type(
+                "Output",
+                (),
+                {"logits": torch.tensor([[[float("nan"), 0.0, 1.0]]])},
+            )()
+
+    with pytest.raises(ValueError, match="non-finite"):
+        score_entropy(FakeModel(), FakeTokenizer(), "Q:", "A")

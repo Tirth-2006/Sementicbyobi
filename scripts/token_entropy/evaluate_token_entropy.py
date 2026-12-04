@@ -1,4 +1,5 @@
 """Evaluate token predictive entropy against low-temperature correctness."""
+import argparse
 import csv
 import json
 import math
@@ -6,30 +7,11 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from scipy.stats import spearmanr
+from scipy.stats import rankdata
 from sklearn.metrics import roc_auc_score
 
+from uncertainty.config import DEFAULT_CONFIG_PATH, load_yaml_config
 
-TOKEN_CSV = Path(
-    "data/generated/trivia_qa_qwen3_20261024_162539_token_entropy_question.csv"
-)
-TOKEN_JSON = Path(
-    "data/generated/trivia_qa_qwen3_20261024_162539_token_entropy.json"
-)
-LOW_TEMP_JSON = Path(
-    "data/generated/trivia_qa_qwen3_20261024_162539_low_temp_correctness.json"
-)
-CLUSTERS_JSON = Path(
-    "data/generated/trivia_qa_qwen3_20261024_162539_clusters.json"
-)
-OUTPUT_JSON = Path("data/generated/token_entropy_evaluation.json")
-OUTPUT_CSV = Path("data/generated/token_entropy_evaluation.csv")
-OUTPUT_REPORT = Path("data/generated/token_entropy_evaluation_report.md")
-
-EXPECTED_QUESTIONS = 100
-BOOTSTRAP_RESAMPLES = 20_000
-RANDOM_SIMULATIONS = 20_000
-RANDOM_SEED = 20261031
 TOLERANCE = 1e-12
 TOKEN_AGGREGATION_TOLERANCE = 1e-12
 
@@ -38,11 +20,19 @@ def finite_nonnegative(value: float) -> bool:
     return math.isfinite(value) and value >= 0
 
 
-def load_token_rows() -> tuple[list[str], dict[str, dict[str, float]]]:
-    with TOKEN_CSV.open("r", encoding="utf-8-sig", newline="") as file:
+def spearman_correlation(left: np.ndarray, right: np.ndarray) -> float:
+    """Compute Spearman correlation using average ranks for ties."""
+    left_ranks = rankdata(left)
+    right_ranks = rankdata(right)
+    value = np.corrcoef(left_ranks, right_ranks)[0, 1]
+    return float(value)
+
+
+def load_token_rows(path: Path) -> tuple[list[str], dict[str, dict[str, float]]]:
+    with path.open("r", encoding="utf-8-sig", newline="") as file:
         rows = list(csv.DictReader(file))
-    if len(rows) != EXPECTED_QUESTIONS:
-        raise ValueError(f"Token CSV must contain 100 rows, found {len(rows)}")
+    if not rows:
+        raise ValueError("Token CSV must contain at least one row")
     order: list[str] = []
     values: dict[str, dict[str, float]] = {}
     required = {"question_id", "mean_token_entropy", "correct"}
@@ -69,12 +59,12 @@ def load_token_rows() -> tuple[list[str], dict[str, dict[str, float]]]:
     return order, values
 
 
-def load_low_temp() -> dict[str, dict[str, float]]:
-    with LOW_TEMP_JSON.open("r", encoding="utf-8") as file:
+def load_low_temp(path: Path) -> dict[str, dict[str, float]]:
+    with path.open("r", encoding="utf-8") as file:
         data = json.load(file)
     questions = data.get("questions")
-    if not isinstance(questions, list) or len(questions) != EXPECTED_QUESTIONS:
-        raise ValueError("Low-temperature JSON must contain 100 questions")
+    if not isinstance(questions, list) or not questions:
+        raise ValueError("Low-temperature JSON must contain questions")
     result: dict[str, dict[str, float]] = {}
     for item in questions:
         if not isinstance(item, dict):
@@ -98,12 +88,12 @@ def load_low_temp() -> dict[str, dict[str, float]]:
     return result
 
 
-def load_semantic_entropy() -> tuple[dict[str, float], dict[str, float]]:
-    with CLUSTERS_JSON.open("r", encoding="utf-8") as file:
+def load_semantic_entropy(path: Path) -> tuple[dict[str, float], dict[str, float]]:
+    with path.open("r", encoding="utf-8") as file:
         data = json.load(file)
     questions = data.get("questions")
-    if not isinstance(questions, dict) or len(questions) != EXPECTED_QUESTIONS:
-        raise ValueError("Cluster JSON must contain 100 questions")
+    if not isinstance(questions, dict) or not questions:
+        raise ValueError("Cluster JSON must contain questions")
     result: dict[str, float] = {}
     recomputed: dict[str, float] = {}
     for question_id, item in questions.items():
@@ -116,21 +106,24 @@ def load_semantic_entropy() -> tuple[dict[str, float], dict[str, float]]:
         sizes = [cluster.get("size") for cluster in clusters]
         if not all(type(size) is int and size > 0 for size in sizes):
             raise ValueError(f"Invalid semantic cluster sizes for {question_id}")
-        if sum(sizes) != 10:
-            raise ValueError(f"Semantic clusters for {question_id} do not total 10")
+        total = sum(sizes)
+        if total <= 0:
+            raise ValueError(f"Semantic clusters for {question_id} are empty")
         result[question_id] = float(entropy)
         recomputed[question_id] = float(
-            -sum((size / 10) * math.log(size / 10) for size in sizes)
+            -sum((size / total) * math.log(size / total) for size in sizes)
         )
     return result, recomputed
 
 
-def load_token_json_ids() -> tuple[set[str], dict[str, dict[str, float]]]:
-    with TOKEN_JSON.open("r", encoding="utf-8") as file:
+def load_token_json_ids(
+    path: Path,
+) -> tuple[set[str], dict[str, dict[str, float]]]:
+    with path.open("r", encoding="utf-8") as file:
         data = json.load(file)
     answers = data.get("answers")
-    if not isinstance(answers, list) or len(answers) != 1000:
-        raise ValueError("Token entropy JSON must contain 1,000 answers")
+    if not isinstance(answers, list) or not answers:
+        raise ValueError("Token entropy JSON must contain answers")
     grouped: dict[str, list[dict[str, Any]]] = {}
     for item in answers:
         if not isinstance(item, dict):
@@ -140,25 +133,20 @@ def load_token_json_ids() -> tuple[set[str], dict[str, dict[str, float]]]:
             raise ValueError("Token entropy JSON contains a missing question ID")
         grouped.setdefault(question_id, []).append(item)
 
-    if len(grouped) != EXPECTED_QUESTIONS:
-        raise ValueError(
-            "Token entropy JSON must contain exactly 100 question IDs, "
-            f"found {len(grouped)}"
-        )
-
     summaries: dict[str, dict[str, float]] = {}
     for question_id, question_answers in grouped.items():
-        if len(question_answers) != 10:
+        answer_count = len(question_answers)
+        if answer_count == 0:
+            raise ValueError(f"{question_id} has no answer records")
+        indices: list[int] = []
+        for answer in question_answers:
+            index = answer.get("answer_index")
+            if not isinstance(index, int) or isinstance(index, bool):
+                raise ValueError(f"{question_id} has a non-integer answer index")
+            indices.append(index)
+        if sorted(indices) != list(range(answer_count)):
             raise ValueError(
-                f"{question_id} must contain exactly 10 answer records, "
-                f"found {len(question_answers)}"
-            )
-        indices = [answer.get("answer_index") for answer in question_answers]
-        if any(type(index) is not int for index in indices):
-            raise ValueError(f"{question_id} has a non-integer answer index")
-        if sorted(indices) != list(range(10)):
-            raise ValueError(
-                f"{question_id} must contain answer indices 0 through 9, "
+                f"{question_id} must contain contiguous answer indices from zero, "
                 f"found {sorted(indices)}"
             )
 
@@ -196,6 +184,7 @@ def load_token_json_ids() -> tuple[set[str], dict[str, dict[str, float]]]:
         summaries[question_id] = {
             "mean_token_entropy": float(np.mean(answer_means)),
             "std_token_entropy": float(np.std(answer_means, ddof=0)),
+            "answer_count": answer_count,
         }
 
     return set(grouped), summaries
@@ -266,8 +255,8 @@ def point_metrics(
 ) -> dict[str, float]:
     incorrect = 1 - exact_match
     return {
-        "spearman_exact_match": float(spearmanr(entropy, exact_match).statistic),
-        "spearman_token_f1": float(spearmanr(entropy, token_f1).statistic),
+        "spearman_exact_match": spearman_correlation(entropy, exact_match),
+        "spearman_token_f1": spearman_correlation(entropy, token_f1),
         "auroc_incorrect": float(roc_auc_score(incorrect, entropy)),
         "aurac": aurac(exact_match, entropy, question_ids),
     }
@@ -286,10 +275,15 @@ def bootstrap(
     exact_match: np.ndarray,
     token_f1: np.ndarray,
     question_ids: list[str],
-) -> tuple[dict[str, dict[str, Any]], dict[str, list[float]]]:
-    rng = np.random.default_rng(RANDOM_SEED)
+    resamples: int,
+    seed: int,
+) -> tuple[
+    dict[str, dict[str, Any]],
+    dict[str, dict[str, list[float]]],
+]:
+    rng = np.random.default_rng(seed)
     indices = rng.integers(
-        0, len(exact_match), size=(BOOTSTRAP_RESAMPLES, len(exact_match))
+        0, len(exact_match), size=(resamples, len(exact_match))
     )
     distributions: dict[str, dict[str, list[float]]] = {
         name: {
@@ -310,13 +304,13 @@ def bootstrap(
         sample_ids = [question_ids[index] for index in sample_indices]
         for name, entropy in estimators.items():
             sample_entropy = entropy[sample_indices]
-            correlation = spearmanr(sample_entropy, sample_exact).statistic
+            correlation = spearman_correlation(sample_entropy, sample_exact)
             if math.isfinite(correlation):
                 distributions[name]["spearman_exact_match"].append(float(correlation))
             else:
                 distributions[name]["spearman_exact_match"].append(float("nan"))
                 undefined[name]["spearman_exact_match"] += 1
-            correlation = spearmanr(sample_entropy, sample_f1).statistic
+            correlation = spearman_correlation(sample_entropy, sample_f1)
             if math.isfinite(correlation):
                 distributions[name]["spearman_token_f1"].append(float(correlation))
             else:
@@ -383,8 +377,11 @@ def paired_differences(
 def random_baseline(
     exact_match: np.ndarray,
     source_order_ids: list[str],
+    simulations: int,
+    bootstrap_resamples: int,
+    seed: int,
 ) -> dict[str, Any]:
-    rng = np.random.default_rng(RANDOM_SEED)
+    rng = np.random.default_rng(seed)
     values = np.asarray(
         [
             aurac(
@@ -392,13 +389,13 @@ def random_baseline(
                 rng.random(len(exact_match)),
                 source_order_ids,
             )
-            for _ in range(RANDOM_SIMULATIONS)
+            for _ in range(simulations)
         ],
         dtype=float,
     )
-    bootstrap_rng = np.random.default_rng(RANDOM_SEED + 1)
+    bootstrap_rng = np.random.default_rng(seed + 1)
     bootstrap_values: list[float] = []
-    for _ in range(BOOTSTRAP_RESAMPLES):
+    for _ in range(bootstrap_resamples):
         sample_indices = bootstrap_rng.integers(
             0, len(exact_match), size=len(exact_match)
         )
@@ -412,13 +409,13 @@ def random_baseline(
             )
         )
     return {
-        "simulations": RANDOM_SIMULATIONS,
-        "random_seed": RANDOM_SEED,
+        "simulations": simulations,
+        "random_seed": seed,
         "method": "continuous_uniform_random_entropy_scores",
         "point_estimate_mean": float(values.mean()),
         "simulation_confidence_interval_95": percentile(values.tolist()),
         "question_level_bootstrap": {
-            "seed": RANDOM_SEED + 1,
+            "seed": seed + 1,
             "confidence_interval_95": percentile(bootstrap_values),
             "valid_samples": len(bootstrap_values),
             "undefined_samples": 0,
@@ -426,14 +423,61 @@ def random_baseline(
     }
 
 
-def main() -> None:
-    source_order, token_values = load_token_rows()
-    token_json_ids, token_json_summaries = load_token_json_ids()
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--token-csv", type=Path, required=True)
+    parser.add_argument("--token-json", type=Path)
+    parser.add_argument("--correctness", type=Path)
+    parser.add_argument("--clusters", type=Path)
+    parser.add_argument("--output-json", type=Path)
+    parser.add_argument("--output-csv", type=Path)
+    parser.add_argument("--output-report", type=Path)
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH)
+    args = parser.parse_args(argv)
+    try:
+        config = load_yaml_config(args.config)
+        settings = config.get("evaluation", {})
+    except (OSError, ValueError) as error:
+        parser.error(f"Could not load configuration {args.config}: {error}")
+    if not isinstance(settings, dict):
+        parser.error("Configuration section 'evaluation' must be an object")
+    bootstrap_resamples = settings.get("metric_bootstrap_resamples")
+    simulations = settings.get("metric_random_simulations")
+    random_seed = settings.get("metric_random_seed")
+    if (
+        type(bootstrap_resamples) is not int
+        or bootstrap_resamples < 1
+        or type(simulations) is not int
+        or simulations < 1
+        or type(random_seed) is not int
+    ):
+        parser.error("Configured statistical settings are invalid")
+    output_prefix = args.token_csv.stem.removesuffix("_token_entropy_question")
+    token_json_path = args.token_json or args.token_csv.with_name(
+        f"{output_prefix}_token_entropy.json"
+    )
+    correctness_path = args.correctness or args.token_csv.with_name(
+        f"{output_prefix}_low_temp_correctness.json"
+    )
+    clusters_path = args.clusters or args.token_csv.with_name(
+        f"{output_prefix}_clusters.json"
+    )
+    output_json = args.output_json or args.token_csv.with_name(
+        f"{output_prefix}_token_entropy_evaluation.json"
+    )
+    output_csv = args.output_csv or args.token_csv.with_name(
+        f"{output_prefix}_token_entropy_evaluation.csv"
+    )
+    output_report = args.output_report or args.token_csv.with_name(
+        f"{output_prefix}_token_entropy_evaluation_report.md"
+    )
+    source_order, token_values = load_token_rows(args.token_csv)
+    token_json_ids, token_json_summaries = load_token_json_ids(token_json_path)
     token_aggregation_validation = validate_token_csv_aggregates(
         token_values, token_json_summaries
     )
-    low_temp = load_low_temp()
-    semantic, recomputed_semantic = load_semantic_entropy()
+    low_temp = load_low_temp(correctness_path)
+    semantic, recomputed_semantic = load_semantic_entropy(clusters_path)
     all_ids = set(source_order)
     if not (all_ids == token_json_ids == set(low_temp) == set(semantic)):
         raise ValueError("Question IDs do not match across required artifacts")
@@ -466,7 +510,12 @@ def main() -> None:
         for name, values in estimators.items()
     }
     bootstrap_results, distributions = bootstrap(
-        estimators, exact_match, token_f1, question_ids
+        estimators,
+        exact_match,
+        token_f1,
+        question_ids,
+        bootstrap_resamples,
+        random_seed,
     )
     paired = paired_differences(distributions)
     for metric, item in paired.items():
@@ -477,6 +526,9 @@ def main() -> None:
     baseline = random_baseline(
         exact_match,
         source_order,
+        simulations,
+        bootstrap_resamples,
+        random_seed,
     )
     semantic_representation_differences = np.abs(
         semantic_entropy - recomputed_semantic_entropy
@@ -496,18 +548,16 @@ def main() -> None:
             "auroc_incorrect": float(
                 roc_auc_score(1 - exact_match, semantic_entropy)
             ),
-            "spearman_exact_match": float(
-                spearmanr(semantic_entropy, exact_match).statistic
+            "spearman_exact_match": spearman_correlation(
+                semantic_entropy, exact_match
             ),
         },
         "recomputed_cluster_size_metrics": {
             "auroc_incorrect": float(
                 roc_auc_score(1 - exact_match, recomputed_semantic_entropy)
             ),
-            "spearman_exact_match": float(
-                spearmanr(
-                    recomputed_semantic_entropy, exact_match
-                ).statistic
+            "spearman_exact_match": spearman_correlation(
+                recomputed_semantic_entropy, exact_match
             ),
         },
         "cause": (
@@ -535,7 +585,7 @@ def main() -> None:
     ]
     output = {
         "metadata": {
-            "n_questions": EXPECTED_QUESTIONS,
+            "n_questions": len(question_ids),
             "correct_answers": int(exact_match.sum()),
             "incorrect_answers": int(len(exact_match) - exact_match.sum()),
             "question_join": "question_id",
@@ -563,8 +613,8 @@ def main() -> None:
             "token_csv_aggregation_tolerance": TOKEN_AGGREGATION_TOLERANCE,
             "bootstrap": {
                 "method": "paired question-level percentile bootstrap",
-                "resamples": BOOTSTRAP_RESAMPLES,
-                "random_seed": RANDOM_SEED,
+                "resamples": bootstrap_resamples,
+                "random_seed": random_seed,
                 "undefined_samples": "reported per metric; not silently discarded",
             },
         },
@@ -574,9 +624,12 @@ def main() -> None:
             "one_row_per_question": True,
             "values_finite_nonnegative": True,
             "correctness_binary": True,
-            "token_json_answer_records": 1000,
+            "token_json_answer_records": sum(
+                summary["answer_count"]
+                for summary in token_json_summaries.values()
+            ),
             "token_json_questions": len(token_json_summaries),
-            "token_json_each_question_has_indices_0_through_9": True,
+            "token_json_answer_indices_contiguous_from_zero": True,
             "token_csv_std_token_entropy_validated": True,
             "token_csv_correctness_matches_low_temperature": True,
             "token_csv_aggregation_reconstruction": token_aggregation_validation,
@@ -588,10 +641,12 @@ def main() -> None:
         "random_rejection_baseline": baseline,
         "rows": rows,
     }
-    OUTPUT_JSON.write_text(
+    output_json.parent.mkdir(parents=True, exist_ok=True)
+    output_json.write_text(
         json.dumps(output, indent=2, allow_nan=False) + "\n", encoding="utf-8"
     )
-    with OUTPUT_CSV.open("w", encoding="utf-8", newline="") as file:
+    output_csv.parent.mkdir(parents=True, exist_ok=True)
+    with output_csv.open("w", encoding="utf-8", newline="") as file:
         fields = [
             "question_id",
             "token_entropy",
@@ -608,7 +663,8 @@ def main() -> None:
         "",
         "## Objective",
         "",
-        "For each of 100 TriviaQA questions, ten temperature-1.0 responses "
+        f"For each of {len(question_ids)} questions, variable-count "
+        "temperature-1.0 responses "
         "were rescored with teacher forcing. Their question-level mean "
         "reconstructed-text token predictive entropy is evaluated as an "
         "uncertainty predictor for the separate temperature-0.1 answer. "
@@ -617,11 +673,14 @@ def main() -> None:
         "",
         "## Validation",
         "",
-        "- 100 joined question rows and 1,000 token-entropy answer records.",
+        f"- {len(question_ids)} joined question rows and "
+        f"{sum(summary['answer_count'] for summary in token_json_summaries.values())} "
+        "token-entropy answer records.",
         "- Joins used `question_id`; all required ID sets matched.",
-        "- Exact-match labels are binary: 27 correct and 73 incorrect.",
+        f"- Exact-match labels are binary: {int(exact_match.sum())} correct and "
+        f"{len(exact_match) - int(exact_match.sum())} incorrect.",
         "- Token and empirical semantic entropy values are finite and nonnegative.",
-        "- Each token-entropy question has exactly 10 answers with indices 0 through 9.",
+        "- Token-entropy answer indices are contiguous from zero within each question.",
         f"- CSV mean and population standard deviation aggregates were independently "
         f"reconstructed from the JSON with tolerance "
         f"{TOKEN_AGGREGATION_TOLERANCE:.0e}; maximum absolute differences were "
@@ -714,10 +773,11 @@ def main() -> None:
             "remain as documented in the extraction report.",
         ]
     )
-    OUTPUT_REPORT.write_text("\n".join(report) + "\n", encoding="utf-8")
+    output_report.parent.mkdir(parents=True, exist_ok=True)
+    output_report.write_text("\n".join(report) + "\n", encoding="utf-8")
     print(json.dumps(point, indent=2))
     print(f"Random baseline mean AURAC: {baseline['point_estimate_mean']:.6f}")
-    print(f"Saved: {OUTPUT_JSON}, {OUTPUT_CSV}, {OUTPUT_REPORT}")
+    print(f"Saved: {output_json}, {output_csv}, {output_report}")
 
 
 if __name__ == "__main__":

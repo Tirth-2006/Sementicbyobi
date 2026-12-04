@@ -1,4 +1,5 @@
 """Independently validate saved Phase 3 token entropy artifacts."""
+import argparse
 import csv
 import json
 import math
@@ -6,18 +7,6 @@ from pathlib import Path
 from typing import Any
 
 
-OUTPUT_JSON = Path(
-    "data/generated/trivia_qa_qwen3_20261024_162539_token_entropy.json"
-)
-OUTPUT_CSV = Path(
-    "data/generated/trivia_qa_qwen3_20261024_162539_token_entropy_question.csv"
-)
-LOW_TEMP_PATH = Path(
-    "data/generated/trivia_qa_qwen3_20261024_162539_low_temp_correctness.json"
-)
-BOUNDARY_PATH = Path("data/generated/token_boundary_audit.json")
-EXPECTED_QUESTIONS = 100
-EXPECTED_ANSWERS = 1000
 TOLERANCE = 1e-6
 
 
@@ -37,17 +26,34 @@ def close(left: float, right: float) -> bool:
     return math.isclose(left, right, rel_tol=TOLERANCE, abs_tol=TOLERANCE)
 
 
-def main() -> None:
-    output = load_json(OUTPUT_JSON)
-    low_temp = load_json(LOW_TEMP_PATH)
-    boundary = load_json(BOUNDARY_PATH)
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output-json", type=Path, required=True)
+    parser.add_argument("--output-csv", type=Path)
+    parser.add_argument("--correctness", type=Path)
+    parser.add_argument("--boundary-audit", type=Path)
+    args = parser.parse_args(argv)
+    output_json = args.output_json or OUTPUT_JSON
+    output_prefix = output_json.stem.removesuffix("_token_entropy")
+    output_csv = args.output_csv or output_json.with_name(
+        f"{output_prefix}_token_entropy_question.csv"
+    )
+    correctness_path = args.correctness or output_json.with_name(
+        f"{output_prefix}_low_temp_correctness.json"
+    )
+    boundary_path = args.boundary_audit or output_json.with_name(
+        f"{output_prefix}_boundary_audit.json"
+    )
+    output = load_json(output_json)
+    low_temp = load_json(correctness_path)
+    boundary = load_json(boundary_path)
     answers = output.get("answers")
-    if not isinstance(answers, list) or len(answers) != EXPECTED_ANSWERS:
-        raise ValueError("JSON must contain exactly 1,000 answer records")
+    if not isinstance(answers, list) or not answers:
+        raise ValueError("JSON must contain answer records")
 
     low_temp_questions = low_temp.get("questions")
-    if not isinstance(low_temp_questions, list) or len(low_temp_questions) != EXPECTED_QUESTIONS:
-        raise ValueError("Low-temperature file must contain 100 questions")
+    if not isinstance(low_temp_questions, list) or not low_temp_questions:
+        raise ValueError("Low-temperature file must contain questions")
     correctness: dict[str, int] = {}
     for question in low_temp_questions:
         if not isinstance(question, dict):
@@ -79,8 +85,6 @@ def main() -> None:
         key = (question_id, answer_index)
         if key in answer_by_key:
             raise ValueError(f"Duplicate answer record: {key}")
-        if not 0 <= answer_index < 10:
-            raise ValueError(f"Answer index out of range: {key}")
         answer_by_key[key] = answer
 
         vector = answer.get("token_entropy_nats")
@@ -103,10 +107,26 @@ def main() -> None:
         variance = sum((value - mean) ** 2 for value in vector) / len(vector)
         standard_deviation = math.sqrt(variance)
         maximum = max(vector)
+        saved_mean = answer.get("mean_token_entropy_nats")
+        saved_std = answer.get("std_token_entropy_nats")
+        saved_maximum = answer.get("maximum_token_entropy_nats")
+        if (
+            not isinstance(saved_mean, (int, float))
+            or isinstance(saved_mean, bool)
+            or not math.isfinite(saved_mean)
+            or not isinstance(saved_std, (int, float))
+            or isinstance(saved_std, bool)
+            or not math.isfinite(saved_std)
+            or not isinstance(saved_maximum, (int, float))
+            or isinstance(saved_maximum, bool)
+            or not math.isfinite(saved_maximum)
+        ):
+            checks["answer_statistics"] = False
+            raise ValueError(f"Invalid answer statistics: {key}")
         if not (
-            close(float(answer.get("mean_token_entropy_nats")), mean)
-            and close(float(answer.get("std_token_entropy_nats")), standard_deviation)
-            and close(float(answer.get("maximum_token_entropy_nats")), maximum)
+            close(float(saved_mean), mean)
+            and close(float(saved_std), standard_deviation)
+            and close(float(saved_maximum), maximum)
         ):
             checks["answer_statistics"] = False
             raise ValueError(f"Answer statistics mismatch: {key}")
@@ -114,21 +134,25 @@ def main() -> None:
         if answer.get("eos_included") is not False:
             raise ValueError(f"EOS handling mismatch: {key}")
 
-    if len({question_id for question_id, _ in answer_by_key}) != EXPECTED_QUESTIONS:
-        raise ValueError("JSON does not contain exactly 100 question IDs")
+    question_counts: dict[str, int] = {}
+    for question_id, _ in answer_by_key:
+        question_counts[question_id] = question_counts.get(question_id, 0) + 1
+    if set(question_counts) != set(correctness):
+        raise ValueError("JSON question IDs do not match low-temperature labels")
     for question_id in correctness:
-        if len(question_means.get(question_id, [])) != 10:
-            raise ValueError(f"Question does not contain exactly 10 answers: {question_id}")
+        answer_count = question_counts[question_id]
+        if len(question_means.get(question_id, [])) != answer_count:
+            raise ValueError(f"Question answer count is inconsistent: {question_id}")
         if not all(
-            (question_id, index) in answer_by_key for index in range(10)
+            (question_id, index) in answer_by_key for index in range(answer_count)
         ):
-            raise ValueError(f"Missing answer index for {question_id}")
+            raise ValueError(f"Answer indices are not contiguous from zero for {question_id}")
     if set(question_means) != set(correctness):
         checks["correctness_labels"] = False
         raise ValueError("Question IDs do not match low-temperature labels")
 
     rows_by_question: dict[str, dict[str, str]] = {}
-    with OUTPUT_CSV.open("r", encoding="utf-8-sig", newline="") as file:
+    with output_csv.open("r", encoding="utf-8-sig", newline="") as file:
         reader = csv.DictReader(file)
         required_fields = {
             "question_id",
@@ -139,8 +163,8 @@ def main() -> None:
         if reader.fieldnames is None or set(reader.fieldnames) != required_fields:
             raise ValueError("CSV columns do not match the required schema")
         csv_rows = list(reader)
-    if len(csv_rows) != EXPECTED_QUESTIONS:
-        raise ValueError("CSV must contain exactly 100 rows")
+    if len(csv_rows) != len(correctness):
+        raise ValueError("CSV row count does not match low-temperature questions")
     for row in csv_rows:
         question_id = row.get("question_id")
         if not isinstance(question_id, str) or question_id in rows_by_question:
@@ -149,9 +173,9 @@ def main() -> None:
         means = question_means.get(question_id)
         if means is None:
             raise ValueError(f"CSV has unknown question ID: {question_id}")
-        expected_mean = sum(means) / 10
+        expected_mean = sum(means) / len(means)
         expected_std = math.sqrt(
-            sum((value - expected_mean) ** 2 for value in means) / 10
+            sum((value - expected_mean) ** 2 for value in means) / len(means)
         )
         if not close(float(row["mean_token_entropy"]), expected_mean):
             checks["question_statistics"] = False
@@ -169,8 +193,6 @@ def main() -> None:
     cases = boundary.get("boundary_crossing_cases")
     if not isinstance(boundary_summary, dict) or not isinstance(cases, list):
         raise ValueError("Boundary audit schema is invalid")
-    if len(cases) != 347:
-        raise ValueError("Boundary audit must contain exactly 347 cases")
     audit_keys = {(case["question_id"], case["answer_index"]) for case in cases}
     if len(audit_keys) != len(cases):
         raise ValueError("Boundary audit contains duplicate cases")
@@ -180,9 +202,9 @@ def main() -> None:
         if answer.get("boundary_crossing_token") is True
     }
     if (
-        boundary_summary.get("answers_audited") != EXPECTED_ANSWERS
-        or boundary_summary.get("answers_with_boundary_crossing_token") != 347
-        or len(audit_keys) != 347
+        boundary_summary.get("answers_audited") != len(answer_by_key)
+        or boundary_summary.get("answers_with_boundary_crossing_token") != len(cases)
+        or len(audit_keys) != len(cases)
         or flagged_keys != audit_keys
     ):
         raise ValueError("Boundary flags or counts do not match the audit")
@@ -191,9 +213,9 @@ def main() -> None:
     print(f"Questions: {len(question_means)}")
     print(f"Answers: {len(answer_by_key)}")
     print(f"CSV rows: {len(csv_rows)}")
-    print("Answer indices: complete 0-9 for every question")
+    print("Answer indices: contiguous from zero for every question")
     print("Correctness labels: match low-temperature file")
-    print("Boundary flags: match 347 audit cases")
+    print(f"Boundary flags: match {len(cases)} audit cases")
     print(f"Tolerance: {TOLERANCE}")
     print(json.dumps(checks, sort_keys=True))
 

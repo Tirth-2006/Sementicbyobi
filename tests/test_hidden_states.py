@@ -66,6 +66,46 @@ def test_answer_positions_errors():
         answer_positions([[0, 2], [2, 6]], 2, 4, [1, None])
 
 
+@pytest.mark.parametrize(
+    ("offsets", "input_ids", "expected_predictor_position"),
+    [
+        ([[0, 0], [0, 2], [2, 3]], [1, 2, 3], 1),
+        ([[0, 2], [2, 3]], [2, 3], 0),
+    ],
+    ids=("with-bos", "without-bos"),
+)
+def test_first_answer_token_uses_previous_position_with_or_without_bos(
+    offsets, input_ids, expected_predictor_position
+):
+    import torch
+
+    from uncertainty.hidden_states.extraction import extract_record
+
+    class FakeTokenizer:
+        def __call__(self, _text, **_kwargs):
+            return {
+                "input_ids": torch.tensor([input_ids]),
+                "offset_mapping": torch.tensor([offsets]),
+            }
+
+    class FakeModel:
+        def parameters(self):
+            return iter((torch.empty(0),))
+
+        def __call__(self, input_ids, **_kwargs):
+            states = torch.arange(input_ids.shape[1], dtype=torch.float32).reshape(
+                1, input_ids.shape[1], 1
+            )
+            return type("Output", (), {"hidden_states": (states,)})()
+
+    features, positions, _ = extract_record(
+        FakeModel(), FakeTokenizer(), "Q:", "A"
+    )
+
+    assert positions == [expected_predictor_position + 1]
+    assert features[0, 0, 0] == expected_predictor_position
+
+
 def test_pool_hidden_states_shapes_and_values():
     torch = pytest.importorskip("torch")
     from uncertainty.hidden_states.extraction import pool_hidden_states

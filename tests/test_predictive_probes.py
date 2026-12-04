@@ -23,7 +23,7 @@ def test_nested_oof_shapes_and_range():
     assert np.isfinite(scores).all()
     assert ((scores >= 0) & (scores <= 1)).all()
     assert set(predictions.tolist()) <= {0, 1}
-    assert len(best_c) == 2 and all(c in (0.1, 1.0) for c in best_c)
+    assert len(best_c) == 25 and all(c in (0.1, 1.0) for c in best_c)
 
 
 def test_nested_oof_learns_a_real_signal():
@@ -46,3 +46,26 @@ def test_nested_oof_threshold_changes_predictions_not_scores():
     s2, p2, _ = nested_oof(features, y, n_jobs=1, threshold=0.9)
     np.testing.assert_allclose(s1, s2)
     assert p2.sum() <= p1.sum()
+
+
+def test_nested_oof_rejects_too_few_examples_for_stratified_folds():
+    features, y = synthetic(n=100)
+    y[:97] = 0
+    y[97:] = 1
+    with np.testing.assert_raises_regex(ValueError, "inner CV"):
+        nested_oof(features, y, n_jobs=1, outer_folds=2, inner_folds=2)
+
+
+def test_nested_oof_supports_configurable_repeated_stratified_folds():
+    features, y = synthetic(n=60)
+    scores, predictions, best_c = nested_oof(
+        features,
+        y,
+        n_jobs=1,
+        outer_folds=3,
+        inner_folds=2,
+        outer_repeats=2,
+    )
+    assert scores.shape == predictions.shape == (len(y),)
+    assert len(best_c) == 6
+    assert np.isfinite(scores).all()

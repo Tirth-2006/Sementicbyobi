@@ -1,21 +1,12 @@
 """Join question-level entropy and low-temperature correctness for AUROC work."""
 import csv
+import argparse
 import json
 import math
 from pathlib import Path
 from typing import Any, Dict, List
 
 
-CLUSTERS_INPUT = Path(
-    "data/generated/trivia_qa_qwen3_20261024_162539_clusters.json"
-)
-CORRECTNESS_INPUT = Path(
-    "data/generated/trivia_qa_qwen3_20261024_162539_low_temp_correctness.json"
-)
-OUTPUT_PATH = Path(
-    "data/generated/trivia_qa_qwen3_20261024_162539_auroc_dataset.csv"
-)
-EXPECTED_QUESTIONS = 100
 CSV_FIELDS = [
     "question_id",
     "entropy_nats",
@@ -52,17 +43,6 @@ def prepare_rows(
         item.get("question_id") if isinstance(item, dict) else None
         for item in correctness_questions
     ]
-
-    if len(cluster_ids) != EXPECTED_QUESTIONS:
-        raise ValueError(
-            f"Expected {EXPECTED_QUESTIONS} clustered questions, found {len(cluster_ids)}"
-        )
-    if len(correctness_questions) != EXPECTED_QUESTIONS:
-        raise ValueError(
-            "Expected "
-            f"{EXPECTED_QUESTIONS} low-temperature correctness records, "
-            f"found {len(correctness_questions)}"
-        )
 
     if len(cluster_ids) != len(set(cluster_ids)):
         raise ValueError("Question IDs in the clustering JSON must be unique")
@@ -133,14 +113,26 @@ def prepare_rows(
     return rows
 
 
-def main() -> None:
-    clusters_data = load_json(CLUSTERS_INPUT)
-    correctness_data = load_json(CORRECTNESS_INPUT)
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--clusters", type=Path, required=True)
+    parser.add_argument("--correctness", type=Path)
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args(argv)
+    correctness_path = args.correctness or args.clusters.with_name(
+        f"{args.clusters.stem.removesuffix('_clusters')}"
+        "_low_temp_correctness.json"
+    )
+    output_path = args.output or args.clusters.with_name(
+        f"{args.clusters.stem.removesuffix('_clusters')}_auroc_dataset.csv"
+    )
+    clusters_data = load_json(args.clusters)
+    correctness_data = load_json(correctness_path)
     rows = prepare_rows(clusters_data, correctness_data)
 
     # All validation and joining is complete before creating the output file.
-    OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with OUTPUT_PATH.open("w", encoding="utf-8-sig", newline="") as output_file:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open("w", encoding="utf-8-sig", newline="") as output_file:
         writer = csv.DictWriter(output_file, fieldnames=CSV_FIELDS)
         writer.writeheader()
         writer.writerows(rows)
@@ -153,7 +145,7 @@ def main() -> None:
     print(f"Correct answers: {correct_count}")
     print(f"Incorrect answers: {incorrect_count}")
     print(f"Mean entropy: {mean_entropy:.6f}")
-    print(f"Output file: {OUTPUT_PATH}")
+    print(f"Output file: {output_path}")
 
 
 if __name__ == "__main__":

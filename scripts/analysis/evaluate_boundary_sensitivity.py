@@ -1,4 +1,5 @@
 """Compare teacher-forced entropy with boundary-excluded token sensitivity."""
+import argparse
 import csv
 import json
 import math
@@ -7,18 +8,6 @@ from typing import Any
 
 import numpy as np
 from scipy.stats import spearmanr
-
-
-SCORES_PATH = Path(
-    "data/generated/trivia_qa_qwen3_20261024_162539_teacher_forced_scores.json"
-)
-AUDIT_PATH = Path("data/generated/token_boundary_audit.json")
-CLUSTERS_PATH = Path(
-    "data/generated/trivia_qa_qwen3_20261024_162539_clusters.json"
-)
-OUTPUT_JSON = Path("data/generated/boundary_sensitivity_results.json")
-OUTPUT_CSV = Path("data/generated/boundary_sensitivity_comparison.csv")
-OUTPUT_REPORT = Path("data/generated/boundary_sensitivity_report.md")
 
 
 def stable_weights(scores: list[float]) -> list[float]:
@@ -78,28 +67,49 @@ def load_boundary_cases(path: Path) -> set[tuple[str, int]]:
     }
 
 
-def main() -> None:
-    with SCORES_PATH.open("r", encoding="utf-8") as input_file:
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--scores", type=Path, required=True)
+    parser.add_argument("--boundary-audit", type=Path)
+    parser.add_argument("--clusters", type=Path, required=True)
+    parser.add_argument("--output-json", type=Path)
+    parser.add_argument("--output-csv", type=Path)
+    parser.add_argument("--output-report", type=Path)
+    args = parser.parse_args(argv)
+    output_prefix = args.clusters.stem.removesuffix("_clusters")
+    boundary_audit_path = args.boundary_audit or args.clusters.with_name(
+        f"{output_prefix}_boundary_audit.json"
+    )
+    output_json = args.output_json or args.clusters.with_name(
+        f"{output_prefix}_boundary_sensitivity_results.json"
+    )
+    output_csv = args.output_csv or args.clusters.with_name(
+        f"{output_prefix}_boundary_sensitivity_comparison.csv"
+    )
+    output_report = args.output_report or args.clusters.with_name(
+        f"{output_prefix}_boundary_sensitivity_report.md"
+    )
+    with args.scores.open("r", encoding="utf-8") as input_file:
         scores_data = json.load(input_file)
-    with CLUSTERS_PATH.open("r", encoding="utf-8") as input_file:
+    with args.clusters.open("r", encoding="utf-8") as input_file:
         clusters_data = json.load(input_file)
 
     scores_questions = scores_data.get("questions")
     cluster_questions = clusters_data.get("questions")
-    if not isinstance(scores_questions, dict) or len(scores_questions) != 100:
-        raise ValueError("Scores must contain exactly 100 questions")
+    if not isinstance(scores_questions, dict) or not scores_questions:
+        raise ValueError("Scores must contain a non-empty questions object")
     if not isinstance(cluster_questions, dict) or set(scores_questions) != set(
         cluster_questions
     ):
         raise ValueError("Score and cluster question IDs do not match")
-    boundary_cases = load_boundary_cases(AUDIT_PATH)
+    boundary_cases = load_boundary_cases(boundary_audit_path)
 
     question_rows: list[dict[str, Any]] = []
     affected_answer_count = 0
     for question_id, score_record in scores_questions.items():
         answers = score_record.get("answers")
-        if not isinstance(answers, list) or len(answers) != 10:
-            raise ValueError(f"{question_id!r} must contain exactly 10 answers")
+        if not isinstance(answers, list) or not answers:
+            raise ValueError(f"{question_id!r} must contain answer records")
         raw_scores: list[float] = []
         excluded_scores: list[float] = []
         crossing_count = 0
@@ -181,7 +191,9 @@ def main() -> None:
 
     summary = {
         "questions": len(question_rows),
-        "answers": len(question_rows) * 10,
+        "answers": sum(
+            len(record["answers"]) for record in scores_questions.values()
+        ),
         "answers_with_boundary_crossing": int(affected_answer_count),
         "questions_with_boundary_crossing": int(affected_mask.sum()),
         "variant_a_entropy": {
@@ -231,9 +243,9 @@ def main() -> None:
 
     output = {
         "metadata": {
-            "scores_file": str(SCORES_PATH),
-            "audit_file": str(AUDIT_PATH),
-            "clusters_file": str(CLUSTERS_PATH),
+            "scores_file": str(args.scores),
+            "audit_file": str(args.boundary_audit),
+            "clusters_file": str(args.clusters),
             "variant_a": "existing full-token raw sequence likelihood",
             "variant_b": (
                 "exclude first boundary-crossing token; sensitivity approximation"
@@ -256,11 +268,13 @@ def main() -> None:
             ),
         },
     }
-    with OUTPUT_JSON.open("w", encoding="utf-8") as output_file:
+    output_json.parent.mkdir(parents=True, exist_ok=True)
+    with output_json.open("w", encoding="utf-8") as output_file:
         json.dump(output, output_file, indent=2)
         output_file.write("\n")
 
-    with OUTPUT_CSV.open("w", encoding="utf-8", newline="") as output_file:
+    output_csv.parent.mkdir(parents=True, exist_ok=True)
+    with output_csv.open("w", encoding="utf-8", newline="") as output_file:
         fields = [
             "question_id",
             "boundary_crossing_answers",
@@ -329,14 +343,21 @@ def main() -> None:
             "Existing Variant A scores remain unchanged.",
         ]
     )
-    OUTPUT_REPORT.write_text("\n".join(report_lines) + "\n", encoding="utf-8")
+    output_report.parent.mkdir(parents=True, exist_ok=True)
+    output_report.write_text("\n".join(report_lines) + "\n", encoding="utf-8")
 
-    print(f"Answers affected: {summary['answers_with_boundary_crossing']}/1000")
-    print(f"Questions affected: {summary['questions_with_boundary_crossing']}/100")
+    print(
+        f"Answers affected: {summary['answers_with_boundary_crossing']}/"
+        f"{summary['answers']}"
+    )
+    print(
+        f"Questions affected: {summary['questions_with_boundary_crossing']}/"
+        f"{summary['questions']}"
+    )
     print(f"Mean absolute entropy difference: {absolute_differences.mean():.6f} nats")
     print(f"Maximum absolute entropy difference: {absolute_differences.max():.6f} nats")
     print(f"Spearman correlation: {correlation.statistic:.6f}")
-    print(f"Saved: {OUTPUT_JSON}, {OUTPUT_CSV}, {OUTPUT_REPORT}")
+    print(f"Saved: {output_json}, {output_csv}, {output_report}")
 
 
 if __name__ == "__main__":

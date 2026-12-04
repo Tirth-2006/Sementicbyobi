@@ -75,9 +75,9 @@ print("   Skip? (press Ctrl+C to skip, Enter to continue)")
 
 try:
     input()
-    from uncertainty.generation.generator import QwenGenerator
+    from uncertainty.generation.generator import CausalLMGenerator
 
-    generator = QwenGenerator(config.model)
+    generator = CausalLMGenerator(config.model)
     print(f"   [OK] Model loaded successfully")
     print(f"   [OK] GPU memory: {generator.get_gpu_memory_mb():.1f} MiB")
 

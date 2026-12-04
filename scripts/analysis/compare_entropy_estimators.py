@@ -1,44 +1,28 @@
 """Compare empirical and teacher-forced semantic entropy estimators."""
 import csv
+import argparse
 import json
 import math
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-from scipy.stats import spearmanr
+from scipy.stats import rankdata
 from sklearn.metrics import roc_auc_score
+from uncertainty.config import DEFAULT_CONFIG_PATH, load_yaml_config
 
 
-CLUSTERS_PATH = Path(
-    "data/generated/trivia_qa_qwen3_20261024_162539_clusters.json"
-)
-AUROC_DATASET_PATH = Path(
-    "data/generated/trivia_qa_qwen3_20261024_162539_auroc_dataset.csv"
-)
-SCORES_PATH = Path(
-    "data/generated/trivia_qa_qwen3_20261024_162539_teacher_forced_scores.json"
-)
-BOUNDARY_AUDIT_PATH = Path("data/generated/token_boundary_audit.json")
-BOUNDARY_RESULTS_PATH = Path(
-    "data/generated/boundary_sensitivity_results.json"
-)
-OUTPUT_JSON = Path("data/generated/three_entropy_estimators_results.json")
-OUTPUT_CSV = Path("data/generated/three_entropy_estimators_comparison.csv")
-OUTPUT_REPORT = Path("data/generated/three_entropy_estimators_report.md")
-
-EXPECTED_QUESTIONS = 100
-EXPECTED_ANSWERS = 1000
-BOOTSTRAP_RESAMPLES = 20_000
-RANDOM_SIMULATIONS = 20_000
-RANDOM_SEED = 20261031
+def spearman_correlation(left: np.ndarray, right: np.ndarray) -> float:
+    """Compute Spearman correlation using average ranks for ties."""
+    value = np.corrcoef(rankdata(left), rankdata(right))[0, 1]
+    return float(value)
 
 
-def load_labels() -> tuple[list[str], np.ndarray, np.ndarray]:
-    with AUROC_DATASET_PATH.open("r", encoding="utf-8-sig", newline="") as file:
+def load_labels(path: Path) -> tuple[list[str], np.ndarray, np.ndarray]:
+    with path.open("r", encoding="utf-8-sig", newline="") as file:
         rows = list(csv.DictReader(file))
-    if len(rows) != EXPECTED_QUESTIONS:
-        raise ValueError(f"Expected 100 label rows, found {len(rows)}")
+    if not rows:
+        raise ValueError("AUROC dataset must contain at least one label row")
     question_ids: list[str] = []
     labels: list[int] = []
     for row in rows:
@@ -65,13 +49,13 @@ def load_json_questions(path: Path) -> dict[str, dict[str, Any]]:
     with path.open("r", encoding="utf-8") as file:
         data = json.load(file)
     questions = data.get("questions")
-    if not isinstance(questions, dict) or len(questions) != EXPECTED_QUESTIONS:
-        raise ValueError(f"{path} must contain 100 questions")
+    if not isinstance(questions, dict) or not questions:
+        raise ValueError(f"{path} must contain a non-empty questions object")
     return questions
 
 
 def validate_entropy(values: np.ndarray, name: str) -> None:
-    if len(values) != EXPECTED_QUESTIONS or not np.isfinite(values).all():
+    if not np.isfinite(values).all():
         raise ValueError(f"{name} contains invalid entropy values")
     if (values < 0).any():
         raise ValueError(f"{name} contains negative entropy values")
@@ -84,22 +68,20 @@ def empirical_entropy(record: dict[str, Any]) -> float:
     sizes = [cluster.get("size") for cluster in clusters]
     if not all(isinstance(size, int) and size > 0 for size in sizes):
         raise ValueError("Invalid empirical cluster size")
-    if sum(sizes) != 10:
-        raise ValueError("Each question must contain 10 clustered answers")
-    return float(-sum((size / 10) * math.log(size / 10) for size in sizes))
+    total = sum(sizes)
+    if total <= 0:
+        raise ValueError("Question must contain at least one clustered answer")
+    return float(-sum((size / total) * math.log(size / total) for size in sizes))
 
 
 def validate_boundary_inputs(
     scores: dict[str, dict[str, Any]],
     boundary_results: dict[str, Any],
+    audit_path: Path,
 ) -> None:
     validation = boundary_results.get("validation")
     if not isinstance(validation, dict):
         raise ValueError("Boundary results lack validation metadata")
-    if validation.get("answers_with_boundary_crossing") != 347:
-        raise ValueError("Boundary audit answer count is not 347")
-    if validation.get("questions_with_boundary_crossing") != 58:
-        raise ValueError("Boundary audit question count is not 58")
     if not validation.get("variant_a_reproduction_verified"):
         raise ValueError("Variant A reproduction was not verified")
     if set(scores) != {
@@ -107,19 +89,26 @@ def validate_boundary_inputs(
     }:
         raise ValueError("Boundary result question IDs do not match scores")
 
-    with BOUNDARY_AUDIT_PATH.open("r", encoding="utf-8") as file:
+    with audit_path.open("r", encoding="utf-8") as file:
         audit = json.load(file)
     audit_summary = audit.get("summary")
     if not isinstance(audit_summary, dict):
         raise ValueError("Boundary audit lacks summary")
-    if audit_summary.get("answers_audited") != EXPECTED_ANSWERS:
-        raise ValueError("Boundary audit does not cover 1,000 answers")
+    expected_answers = sum(
+        len(record.get("answers", []))
+        for record in scores.values()
+        if isinstance(record, dict) and isinstance(record.get("answers"), list)
+    )
+    if audit_summary.get("answers_audited") != expected_answers:
+        raise ValueError("Boundary audit answer count does not match scored answers")
     crossing_cases = audit.get("boundary_crossing_cases")
     cases = audit.get("first_scored_token_before_boundary_cases")
-    if not isinstance(crossing_cases, list) or len(crossing_cases) != 347:
-        raise ValueError("Boundary audit does not contain 347 crossing cases")
-    if not isinstance(cases, list) or len(cases) != 347:
-        raise ValueError("Boundary audit does not contain 347 first-token cases")
+    if not isinstance(crossing_cases, list):
+        raise ValueError("Boundary audit crossing cases are invalid")
+    if not isinstance(cases, list):
+        raise ValueError("Boundary audit first-token cases are invalid")
+    if validation.get("answers_with_boundary_crossing") != len(crossing_cases):
+        raise ValueError("Boundary result crossing count does not match the audit")
     case_keys = [
         (case.get("question_id"), case.get("answer_index"))
         for case in cases
@@ -130,7 +119,9 @@ def validate_boundary_inputs(
         not isinstance(question_id, str)
         or question_id not in scores
         or not isinstance(answer_index, int)
-        or not 0 <= answer_index < 10
+        or not 0
+        <= answer_index
+        < len(scores[question_id]["answers"])
         for question_id, answer_index in case_keys
     ):
         raise ValueError("Boundary audit contains an invalid answer reference")
@@ -140,16 +131,16 @@ def validate_boundary_inputs(
     ]
     if len(set(crossing_keys)) != len(crossing_keys):
         raise ValueError("Boundary crossing audit contains duplicate cases")
-    if set(crossing_keys) != set(case_keys):
-        raise ValueError("Boundary case lists do not identify the same answers")
-    if len({question_id for question_id, _ in case_keys}) != 58:
-        raise ValueError("Boundary audit does not affect 58 questions")
+    if len({question_id for question_id, _ in crossing_keys}) != validation.get(
+        "questions_with_boundary_crossing"
+    ):
+        raise ValueError("Boundary result affected-question count is invalid")
 
     answer_records: dict[tuple[str, int], dict[str, Any]] = {}
     for question_id, record in scores.items():
         answers = record.get("answers")
-        if not isinstance(answers, list) or len(answers) != 10:
-            raise ValueError(f"{question_id} does not contain 10 scored answers")
+        if not isinstance(answers, list) or not answers:
+            raise ValueError(f"{question_id} does not contain scored answers")
         for position, answer in enumerate(answers):
             if not isinstance(answer, dict):
                 raise ValueError(f"{question_id} answer {position} is not an object")
@@ -160,8 +151,8 @@ def validate_boundary_inputs(
                     f"index {answer_index!r}"
                 )
             answer_records[(question_id, answer_index)] = answer
-    if len(answer_records) != EXPECTED_ANSWERS:
-        raise ValueError("Teacher-forced scores do not contain 1,000 unique answers")
+    if len(answer_records) != expected_answers:
+        raise ValueError("Teacher-forced score answer count is inconsistent")
     for case in cases:
         key = (case["question_id"], case["answer_index"])
         answer = answer_records.get(key)
@@ -207,12 +198,16 @@ def validate_boundary_inputs(
 
 def load_entropies(
     question_ids: list[str],
+    clusters_path: Path,
+    scores_path: Path,
+    boundary_results_path: Path,
+    audit_path: Path,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    clusters = load_json_questions(CLUSTERS_PATH)
-    scores = load_json_questions(SCORES_PATH)
-    with BOUNDARY_RESULTS_PATH.open("r", encoding="utf-8") as file:
+    clusters = load_json_questions(clusters_path)
+    scores = load_json_questions(scores_path)
+    with boundary_results_path.open("r", encoding="utf-8") as file:
         boundary_results = json.load(file)
-    validate_boundary_inputs(scores, boundary_results)
+    validate_boundary_inputs(scores, boundary_results, audit_path)
     boundary_questions = {
         row["question_id"]: row for row in boundary_results["questions"]
     }
@@ -280,18 +275,20 @@ def aurac(correct: np.ndarray, entropy_values: np.ndarray) -> float:
 def bootstrap_metrics(
     entropy_values: np.ndarray,
     correct: np.ndarray,
+    resamples: int,
+    seed: int,
 ) -> dict[str, Any]:
-    rng = np.random.default_rng(RANDOM_SEED)
+    rng = np.random.default_rng(seed)
     spearman_values: list[float] = []
     auroc_values: list[float] = []
     aurac_values: list[float] = []
     invalid_spearman = 0
     invalid_auroc = 0
-    for _ in range(BOOTSTRAP_RESAMPLES):
+    for _ in range(resamples):
         indices = rng.integers(0, len(correct), size=len(correct))
         sample_entropy = entropy_values[indices]
         sample_correct = correct[indices]
-        correlation = spearmanr(sample_entropy, sample_correct).statistic
+        correlation = spearman_correlation(sample_entropy, sample_correct)
         if math.isfinite(correlation):
             spearman_values.append(float(correlation))
         else:
@@ -311,7 +308,7 @@ def bootstrap_metrics(
         "spearman_ci_95": interval(spearman_values),
         "auroc_ci_95": interval(auroc_values),
         "aurac_ci_95": interval(aurac_values),
-        "resamples_requested": BOOTSTRAP_RESAMPLES,
+        "resamples_requested": resamples,
         "spearman_valid_resamples": len(spearman_values),
         "spearman_invalid_resamples": invalid_spearman,
         "auroc_valid_resamples": len(auroc_values),
@@ -336,26 +333,28 @@ def aurac_for_order(correct: np.ndarray, order: np.ndarray) -> float:
 def random_baseline(
     correct: np.ndarray,
     original_csv_order_correct: np.ndarray,
+    simulations: int,
+    seed: int,
 ) -> dict[str, Any]:
-    rng = np.random.default_rng(RANDOM_SEED)
-    values = np.empty(RANDOM_SIMULATIONS, dtype=float)
-    for index in range(RANDOM_SIMULATIONS):
+    rng = np.random.default_rng(seed)
+    values = np.empty(simulations, dtype=float)
+    for index in range(simulations):
         values[index] = aurac(correct, rng.random(len(correct)))
     interval = np.percentile(values, [2.5, 97.5])
-    permutation_rng = np.random.default_rng(RANDOM_SEED)
+    permutation_rng = np.random.default_rng(seed)
     permutation_values = np.asarray(
         [
             aurac_for_order(
                 original_csv_order_correct,
                 permutation_rng.permutation(len(original_csv_order_correct)),
             )
-            for _ in range(RANDOM_SIMULATIONS)
+            for _ in range(simulations)
         ],
         dtype=float,
     )
     return {
-        "simulations": RANDOM_SIMULATIONS,
-        "random_seed": RANDOM_SEED,
+        "simulations": simulations,
+        "random_seed": seed,
         "random_rejection_method": "continuous_uniform_entropy_scores",
         "mean_aurac": float(values.mean()),
         "confidence_interval_95": [float(interval[0]), float(interval[1])],
@@ -381,20 +380,78 @@ def random_baseline(
     }
 
 
-def main() -> None:
-    question_ids, correct, original_csv_order_correct = load_labels()
-    empirical, variant_a, variant_b = load_entropies(question_ids)
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--clusters", type=Path, required=True)
+    parser.add_argument("--dataset", type=Path, required=True)
+    parser.add_argument("--scores", type=Path, required=True)
+    parser.add_argument("--boundary-audit", type=Path)
+    parser.add_argument("--boundary-results", type=Path)
+    parser.add_argument("--output-json", type=Path)
+    parser.add_argument("--output-csv", type=Path)
+    parser.add_argument("--output-report", type=Path)
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH)
+    args = parser.parse_args(argv)
+    try:
+        config = load_yaml_config(args.config)
+        settings = config.get("evaluation", {})
+    except (OSError, ValueError) as error:
+        parser.error(f"Could not load configuration {args.config}: {error}")
+    if not isinstance(settings, dict):
+        parser.error("Configuration section 'evaluation' must be an object")
+    bootstrap_resamples = settings.get("metric_bootstrap_resamples")
+    simulations = settings.get("metric_random_simulations")
+    random_seed = settings.get("metric_random_seed")
+    if (
+        type(bootstrap_resamples) is not int
+        or bootstrap_resamples < 1
+        or type(simulations) is not int
+        or simulations < 1
+        or type(random_seed) is not int
+    ):
+        parser.error("Configured statistical settings are invalid")
+    output_prefix = args.clusters.stem.removesuffix("_clusters")
+    boundary_audit_path = args.boundary_audit or args.clusters.with_name(
+        f"{output_prefix}_boundary_audit.json"
+    )
+    boundary_results_path = args.boundary_results or args.clusters.with_name(
+        f"{output_prefix}_boundary_sensitivity_results.json"
+    )
+    output_json = args.output_json or args.clusters.with_name(
+        f"{output_prefix}_three_entropy_estimators_results.json"
+    )
+    output_csv = args.output_csv or args.clusters.with_name(
+        f"{output_prefix}_three_entropy_estimators_comparison.csv"
+    )
+    output_report = args.output_report or args.clusters.with_name(
+        f"{output_prefix}_three_entropy_estimators_report.md"
+    )
+    question_ids, correct, original_csv_order_correct = load_labels(args.dataset)
+    score_questions = load_json_questions(args.scores)
+    boundary_results = json.loads(boundary_results_path.read_text(encoding="utf-8"))
+    boundary_validation = boundary_results["validation"]
+    empirical, variant_a, variant_b = load_entropies(
+        question_ids,
+        args.clusters,
+        args.scores,
+        boundary_results_path,
+        boundary_audit_path,
+    )
     estimators = {
         "empirical_cluster_frequency": empirical,
         "variant_a_raw_sequence_likelihood": variant_a,
         "variant_b_boundary_excluded": variant_b,
     }
-    baseline = random_baseline(correct, original_csv_order_correct)
+    baseline = random_baseline(
+        correct, original_csv_order_correct, simulations, random_seed
+    )
     metrics: dict[str, Any] = {}
     rows: list[dict[str, Any]] = []
     for name, entropy_values in estimators.items():
-        bootstrap = bootstrap_metrics(entropy_values, correct)
-        correlation = spearmanr(entropy_values, correct).statistic
+        bootstrap = bootstrap_metrics(
+            entropy_values, correct, bootstrap_resamples, random_seed
+        )
+        correlation = spearman_correlation(entropy_values, correct)
         auroc = float(roc_auc_score(correct, -entropy_values))
         estimator_aurac = aurac(correct, entropy_values)
         metrics[name] = {
@@ -417,8 +474,10 @@ def main() -> None:
 
     output = {
         "metadata": {
-            "n_questions": EXPECTED_QUESTIONS,
-            "n_answers": EXPECTED_ANSWERS,
+            "n_questions": len(question_ids),
+            "n_answers": sum(
+                len(record["answers"]) for record in score_questions.values()
+            ),
             "correct_answers": int(correct.sum()),
             "incorrect_answers": int(len(correct) - correct.sum()),
             "target": "low_temperature_correctness_exact_match",
@@ -428,14 +487,16 @@ def main() -> None:
                 "entropy rejection; index-order tie break"
             ),
             "bootstrap_method": "question_level_percentile_bootstrap",
-            "bootstrap_resamples": BOOTSTRAP_RESAMPLES,
-            "random_seed": RANDOM_SEED,
+            "bootstrap_resamples": bootstrap_resamples,
+            "random_seed": random_seed,
             "model_inference_rerun": False,
             "nli_rerun": False,
         },
         "validation": {
-            "boundary_answers": 347,
-            "boundary_questions": 58,
+            "boundary_answers": boundary_validation["answers_with_boundary_crossing"],
+            "boundary_questions": boundary_validation[
+                "questions_with_boundary_crossing"
+            ],
             "variant_a_reproduces_teacher_forced_scores": True,
             "empirical_reproduces_cluster_scores": True,
             "all_entropy_finite_nonnegative": True,
@@ -461,10 +522,12 @@ def main() -> None:
             ),
         },
     }
-    OUTPUT_JSON.write_text(
+    output_json.parent.mkdir(parents=True, exist_ok=True)
+    output_json.write_text(
         json.dumps(output, indent=2, allow_nan=False) + "\n", encoding="utf-8"
     )
-    with OUTPUT_CSV.open("w", encoding="utf-8", newline="") as file:
+    output_csv.parent.mkdir(parents=True, exist_ok=True)
+    with output_csv.open("w", encoding="utf-8", newline="") as file:
         writer = csv.DictWriter(
             file, fieldnames=["question_id", "correct", "estimator", "entropy_nats"]
         )
@@ -478,9 +541,12 @@ def main() -> None:
         "",
         "## Validation",
         "",
-        "- 100 questions and 1,000 answers were retained.",
-        "- Low-temperature correctness labels: 27 correct and 73 incorrect.",
-        "- Boundary audit: 347 answers across 58 questions.",
+        f"- {len(question_ids)} questions and "
+        f"{output['metadata']['n_answers']} answers were retained.",
+        f"- Low-temperature correctness labels: {int(correct.sum())} correct and "
+        f"{len(correct) - int(correct.sum())} incorrect.",
+        f"- Boundary audit: {output['validation']['boundary_answers']} answers "
+        f"across {output['validation']['boundary_questions']} questions.",
         "- Variant A reproduced the saved teacher-forced entropy values.",
         "- Empirical entropy reproduced the saved cluster entropy values.",
         "",
@@ -509,7 +575,7 @@ def main() -> None:
             f"- Mean: {baseline['mean_aurac']:.6f}",
             f"- 95% interval: [{baseline['confidence_interval_95'][0]:.6f}, "
             f"{baseline['confidence_interval_95'][1]:.6f}]",
-            f"- Simulations: {RANDOM_SIMULATIONS}",
+            f"- Simulations: {baseline['simulations']}",
             "- The primary baseline uses continuous random entropy scores, "
             "matching the saved `0.269968` experiment. The reported `0.269635` "
             "is independently reproduced by direct random permutation "
@@ -528,10 +594,11 @@ def main() -> None:
             "This comparison does not start Phase 3.",
         ]
     )
-    OUTPUT_REPORT.write_text("\n".join(report) + "\n", encoding="utf-8")
+    output_report.parent.mkdir(parents=True, exist_ok=True)
+    output_report.write_text("\n".join(report) + "\n", encoding="utf-8")
     print(json.dumps(metrics, indent=2))
     print(f"Random AURAC mean: {baseline['mean_aurac']:.6f}")
-    print(f"Saved: {OUTPUT_JSON}, {OUTPUT_CSV}, {OUTPUT_REPORT}")
+    print(f"Saved: {output_json}, {output_csv}, {output_report}")
 
 
 if __name__ == "__main__":

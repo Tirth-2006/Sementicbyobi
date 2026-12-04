@@ -1,9 +1,9 @@
 model:
-  name: Qwen3-1.7B
+  name: local-causal-lm
   quantization: 4bit_nf4_double
   device_map: auto
   # model_dir is intentionally not set here: export UNCERTAINTY_MODEL_DIR
-  # (path to the local Qwen3-1.7B directory containing config.json).
+  # (path to a local Hugging Face causal-LM directory containing config.json).
 generation:
   temperature_low: 0.1
   temperature_high: 1.0
@@ -12,14 +12,30 @@ generation:
   num_generations: 10
   max_new_tokens: 64
   do_sample: true            # sample when true and temperature > 0, else greedy
-  enable_thinking: false     # documentation only: raw text prompts, no chat template; true is rejected
 data:
   dataset: trivia_qa
   split: validation
   num_questions: 100
   few_shot_examples: 5
+  random_seed: 42
+  nested_sample_prefix_size: 100
+semantic:
+  nli_model: cross-encoder/nli-deberta-v3-small
+  entailment_threshold: 0.5
 evaluation:
   random_seed: 20261106
-  outer_folds: 2
-  inner_folds: 2
+  metric_random_seed: 20261031
+  analysis_random_seed: 20261102
+  outer_folds: 5
+  inner_folds: 5
+  outer_repeats: 5
   regularization_grid: [0.1, 1.0]
+  classification_threshold: 0.5
+  bootstrap_resamples: 100
+  metric_bootstrap_resamples: 20000
+  metric_random_simulations: 20000
+  permutation_resamples: 100000
+  order_permutations: 1000
+  manual_review_pairs: 50
+  nli_threshold_sensitivity: [0.4, 0.5, 0.6, 0.7]
+output_dir: results

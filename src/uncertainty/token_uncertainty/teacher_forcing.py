@@ -10,11 +10,9 @@ from typing import Any
 from ..utils.alignment import answer_token_positions, build_prompt
 from .predictive_entropy import CausalModelProtocol, TokenizerProtocol
 
-EOS_TOKEN_ID = 151645
 validate_offsets = answer_token_positions
 
 __all__ = [
-    "EOS_TOKEN_ID",
     "build_prompt",
     "cluster_probabilities",
     "entropy",

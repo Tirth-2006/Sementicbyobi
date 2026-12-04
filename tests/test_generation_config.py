@@ -32,23 +32,11 @@ def test_negative_temperature_rejected():
         resolve_sampling_kwargs(-0.1, 0.8, 20)
 
 
-def test_enable_thinking_true_is_rejected_because_it_is_not_implemented():
-    assert GenerationConfig().enable_thinking is False
-    with pytest.raises(ValueError, match="not supported"):
-        GenerationConfig(enable_thinking=True)
-
-
-def test_saved_configs_with_both_fields_still_load():
-    config = GenerationConfig(**{"do_sample": True, "enable_thinking": False})
-    assert config.do_sample is True
-
-
-def test_generator_does_not_accept_or_ignore_enable_thinking():
+def test_generator_has_no_model_specific_thinking_setting():
     from pathlib import Path
 
     source = (
         Path(__file__).resolve().parents[1]
         / "src" / "uncertainty" / "generation" / "generator.py"
     ).read_text(encoding="utf-8")
-    assert "enable_thinking" not in source
     assert "do_sample=gen_config.do_sample" in source

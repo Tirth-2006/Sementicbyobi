@@ -1,4 +1,5 @@
 """Validate AURAC, significance, and NLI-threshold sensitivity."""
+import argparse
 import csv
 import json
 import math
@@ -8,23 +9,7 @@ from typing import Any
 import numpy as np
 from sklearn.metrics import roc_auc_score
 
-
-CLUSTERS_INPUT = Path(
-    "data/generated/trivia_qa_qwen3_20261024_162539_clusters.json"
-)
-AUROC_DATASET_INPUT = Path(
-    "data/generated/trivia_qa_qwen3_20261024_162539_auroc_dataset.csv"
-)
-EXISTING_AURAC_INPUT = Path(
-    "data/generated/trivia_qa_qwen3_20261024_162539_aurac_results.json"
-)
-OUTPUT_PATH = Path(
-    "data/generated/trivia_qa_qwen3_20261024_162539_selective_validation.json"
-)
-BOOTSTRAP_RESAMPLES = 20_000
-RANDOM_SIMULATIONS = 20_000
-RANDOM_SEED = 20261031
-THRESHOLDS = (0.4, 0.5, 0.6, 0.7)
+from uncertainty.config import DEFAULT_CONFIG_PATH, load_yaml_config
 
 
 def load_dataset(path: Path) -> dict[str, tuple[float, int]]:
@@ -32,8 +17,8 @@ def load_dataset(path: Path) -> dict[str, tuple[float, int]]:
     with path.open("r", encoding="utf-8-sig", newline="") as input_file:
         rows = list(csv.DictReader(input_file))
 
-    if len(rows) != 100:
-        raise ValueError(f"Expected 100 AUROC rows, found {len(rows)}")
+    if not rows:
+        raise ValueError("AUROC dataset must contain at least one row")
 
     observations: dict[str, tuple[float, int]] = {}
     for row in rows:
@@ -56,8 +41,8 @@ def load_clusters(path: Path) -> dict[str, dict[str, Any]]:
     with path.open("r", encoding="utf-8") as input_file:
         data = json.load(input_file)
     questions = data.get("questions")
-    if not isinstance(questions, dict) or len(questions) != 100:
-        raise ValueError("Clustering JSON must contain 100 questions")
+    if not isinstance(questions, dict) or not questions:
+        raise ValueError("Clustering JSON must contain a non-empty questions object")
     return questions
 
 
@@ -135,11 +120,13 @@ def aurac(correct: np.ndarray, entropy_values: np.ndarray) -> float:
 def bootstrap_aurac(
     correct: np.ndarray,
     entropy_values: np.ndarray,
+    resamples: int,
+    seed: int,
 ) -> tuple[float, float, int]:
     """Estimate a percentile question-level bootstrap interval for AURAC."""
-    rng = np.random.default_rng(RANDOM_SEED)
-    estimates = np.empty(BOOTSTRAP_RESAMPLES, dtype=float)
-    for sample_index in range(BOOTSTRAP_RESAMPLES):
+    rng = np.random.default_rng(seed)
+    estimates = np.empty(resamples, dtype=float)
+    for sample_index in range(resamples):
         indices = rng.integers(0, len(correct), size=len(correct))
         estimates[sample_index] = aurac(
             correct[indices], entropy_values[indices]
@@ -148,19 +135,61 @@ def bootstrap_aurac(
     return float(interval[0]), float(interval[1]), len(estimates)
 
 
-def random_auracs(correct: np.ndarray) -> np.ndarray:
+def random_auracs(
+    correct: np.ndarray, simulations: int, seed: int
+) -> np.ndarray:
     """Generate the null distribution from random rejection orders."""
-    rng = np.random.default_rng(RANDOM_SEED)
-    values = np.empty(RANDOM_SIMULATIONS, dtype=float)
-    for index in range(RANDOM_SIMULATIONS):
+    rng = np.random.default_rng(seed)
+    values = np.empty(simulations, dtype=float)
+    for index in range(simulations):
         random_entropy = rng.random(len(correct))
         values[index] = aurac(correct, random_entropy)
     return values
 
 
-def main() -> None:
-    observations = load_dataset(AUROC_DATASET_INPUT)
-    cluster_records = load_clusters(CLUSTERS_INPUT)
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--clusters", type=Path, required=True)
+    parser.add_argument("--dataset", type=Path, required=True)
+    parser.add_argument("--aurac-results", type=Path)
+    parser.add_argument("--auroc-results", type=Path)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH)
+    args = parser.parse_args(argv)
+    try:
+        config = load_yaml_config(args.config)
+        settings = config.get("evaluation", {})
+    except (OSError, ValueError) as error:
+        parser.error(f"Could not load configuration {args.config}: {error}")
+    if not isinstance(settings, dict):
+        parser.error("Configuration section 'evaluation' must be an object")
+    bootstrap_resamples = settings.get("metric_bootstrap_resamples")
+    simulations = settings.get("metric_random_simulations")
+    random_seed = settings.get("metric_random_seed")
+    thresholds = settings.get("nli_threshold_sensitivity")
+    if (
+        type(bootstrap_resamples) is not int
+        or bootstrap_resamples < 1
+        or type(simulations) is not int
+        or simulations < 1
+        or type(random_seed) is not int
+        or not isinstance(thresholds, list)
+        or not thresholds
+        or any(not isinstance(value, (int, float)) for value in thresholds)
+    ):
+        parser.error("Configured statistical settings are invalid")
+    dataset_prefix = args.dataset.stem.removesuffix("_auroc_dataset")
+    aurac_results_path = args.aurac_results or args.dataset.with_name(
+        f"{dataset_prefix}_aurac_results.json"
+    )
+    auroc_results_path = args.auroc_results or args.dataset.with_name(
+        f"{dataset_prefix}_auroc_results.json"
+    )
+    output_path = args.output or args.dataset.with_name(
+        f"{dataset_prefix}_selective_validation.json"
+    )
+    observations = load_dataset(args.dataset)
+    cluster_records = load_clusters(args.clusters)
     if set(observations) != set(cluster_records):
         raise ValueError("AUROC and clustering question IDs do not match")
 
@@ -174,21 +203,19 @@ def main() -> None:
         dtype=int,
     )
 
-    stored_results = json.loads(EXISTING_AURAC_INPUT.read_text(encoding="utf-8"))
+    stored_results = json.loads(aurac_results_path.read_text(encoding="utf-8"))
     stored_aurac = float(stored_results["aurac"]["value"])
     recomputed_aurac = aurac(correct, baseline_entropy)
     stored_auroc = float(
         json.loads(
-            Path(
-                "data/generated/trivia_qa_qwen3_20261024_162539_auroc_results.json"
-            ).read_text(encoding="utf-8")
+            auroc_results_path.read_text(encoding="utf-8")
         )["auroc"]
     )
     ci_low, ci_high, valid_bootstrap = bootstrap_aurac(
-        correct, baseline_entropy
+        correct, baseline_entropy, bootstrap_resamples, random_seed
     )
 
-    random_values = random_auracs(correct)
+    random_values = random_auracs(correct, simulations, random_seed)
     random_interval = np.percentile(random_values, [2.5, 97.5])
     random_p_value = float(
         (1 + np.count_nonzero(random_values >= recomputed_aurac))
@@ -196,7 +223,7 @@ def main() -> None:
     )
 
     sensitivity: list[dict[str, Any]] = []
-    for threshold in THRESHOLDS:
+    for threshold in thresholds:
         threshold_entropy = np.asarray(
             [
                 entropy(threshold_clusters(cluster_records[question_id], threshold))
@@ -233,13 +260,13 @@ def main() -> None:
         "aurac_bootstrap": {
             "method": "question_level_percentile_bootstrap",
             "resamples": valid_bootstrap,
-            "random_seed": RANDOM_SEED,
+            "random_seed": random_seed,
             "confidence_interval_95": [ci_low, ci_high],
         },
         "random_rejection_test": {
             "method": "one_sided_monte_carlo_randomization_test",
-            "simulations": RANDOM_SIMULATIONS,
-            "random_seed": RANDOM_SEED,
+            "simulations": simulations,
+            "random_seed": random_seed,
             "null_mean_aurac": float(random_values.mean()),
             "null_confidence_interval_95": [
                 float(random_interval[0]),
@@ -252,8 +279,8 @@ def main() -> None:
         },
         "nli_threshold_sensitivity": sensitivity,
     }
-    OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    OUTPUT_PATH.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
 
     print(f"Recomputed AURAC: {recomputed_aurac:.6f}")
     print(f"AURAC 95% bootstrap CI: [{ci_low:.6f}, {ci_high:.6f}]")
@@ -263,7 +290,7 @@ def main() -> None:
             f"Threshold {result['threshold']:.1f}: "
             f"AUROC={result['auroc']:.6f}, AURAC={result['aurac']:.6f}"
         )
-    print(f"Saved validation results to: {OUTPUT_PATH}")
+    print(f"Saved validation results to: {output_path}")
 
 
 if __name__ == "__main__":

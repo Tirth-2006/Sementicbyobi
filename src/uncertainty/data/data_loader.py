@@ -11,14 +11,24 @@ logger = logging.getLogger(__name__)
 class TriviaQALoader:
     """Load and process TriviaQA dataset."""
 
-    def __init__(self, seed: int = 42):
+    def __init__(
+        self,
+        seed: int = 42,
+        nested_sample_prefix_size: int = 100,
+    ):
         """Initialize loader.
 
         Args:
             seed: Random seed for reproducibility
         """
+        if (
+            type(nested_sample_prefix_size) is not int
+            or nested_sample_prefix_size < 1
+        ):
+            raise ValueError("nested_sample_prefix_size must be a positive integer")
         self.seed = seed
-        random.seed(seed)
+        self.nested_sample_prefix_size = nested_sample_prefix_size
+        self._random = random.Random(seed)
         self.dataset = None
         self.train_data = None
         self.val_data = None
@@ -76,7 +86,7 @@ class TriviaQALoader:
         if num_examples is None:
             indices = range(len(self.train_data))
         else:
-            indices = random.sample(range(len(self.train_data)),
+            indices = self._random.sample(range(len(self.train_data)),
                                    min(num_examples, len(self.train_data)))
 
         return [self._format_example(self.train_data[i]) for i in indices]
@@ -96,8 +106,24 @@ class TriviaQALoader:
         if num_examples is None:
             indices = range(len(self.val_data))
         else:
-            indices = random.sample(range(len(self.val_data)),
-                                   min(num_examples, len(self.val_data)))
+            count = min(num_examples, len(self.val_data))
+            if count <= self.nested_sample_prefix_size:
+                indices = self._random.sample(range(len(self.val_data)), count)
+            else:
+                prefix_count = min(
+                    self.nested_sample_prefix_size, len(self.val_data)
+                )
+                prefix = self._random.sample(
+                    range(len(self.val_data)), prefix_count
+                )
+                prefix_set = set(prefix)
+                remaining = [
+                    index
+                    for index in range(len(self.val_data))
+                    if index not in prefix_set
+                ]
+                self._random.shuffle(remaining)
+                indices = prefix + remaining[: count - prefix_count]
 
         return [self._format_example(self.val_data[i]) for i in indices]
 
@@ -114,7 +140,7 @@ class TriviaQALoader:
             raise ValueError("Dataset not loaded. Call load() first.")
 
         # Select random indices from training set
-        indices = random.sample(range(len(self.train_data)), num_examples)
+        indices = self._random.sample(range(len(self.train_data)), num_examples)
         examples = [self._format_example(self.train_data[i]) for i in indices]
 
         logger.info(f"Selected {num_examples} few-shot examples from indices: {indices}")
@@ -122,7 +148,11 @@ class TriviaQALoader:
         return indices, examples
 
 
-def load_dataset_by_name(dataset_name: str, seed: int = 42):
+def load_dataset_by_name(
+    dataset_name: str,
+    seed: int = 42,
+    nested_sample_prefix_size: int = 100,
+):
     """Load dataset by name.
 
     Args:
@@ -133,6 +163,9 @@ def load_dataset_by_name(dataset_name: str, seed: int = 42):
         Dataset loader instance
     """
     if dataset_name == "trivia_qa":
-        return TriviaQALoader(seed=seed).load()
+        return TriviaQALoader(
+            seed=seed,
+            nested_sample_prefix_size=nested_sample_prefix_size,
+        ).load()
     else:
         raise NotImplementedError(f"Dataset '{dataset_name}' not yet implemented")

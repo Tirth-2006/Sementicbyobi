@@ -20,6 +20,7 @@ generation_config.json
 # Generated experiment outputs.
 # Existing tracked files stay tracked. New large outputs are ignored; small,
 # stable reports are allow-listed below (curated copies belong in results/).
+/results/*/*/*/*/
 data/generated/*
 !data/generated/*_report.md
 !data/generated/*_aurac_curve.csv

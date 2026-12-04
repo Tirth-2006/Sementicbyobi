@@ -1,31 +1,18 @@
 """Extract and evaluate post-token hidden-state dispersion."""
+import argparse
 import json
 from pathlib import Path
-from typing import Any
 
 import numpy as np
 import torch
 
 from scripts.hidden_states import extract_hidden_state_features as original
-
-
-OUTPUT_FEATURES = Path(
-    "data/generated/"
-    "trivia_qa_qwen3_20261024_162539_post_token_hidden_state_features.npz"
+from uncertainty.config import DEFAULT_CONFIG_PATH, load_yaml_config, resolve_model_dir
+from uncertainty.hidden_states.checkpoint import (
+    QuestionCheckpoint,
+    mean_rows,
+    open_memmap,
 )
-OUTPUT_QUESTIONS = Path(
-    "data/generated/"
-    "trivia_qa_qwen3_20261024_162539_post_token_hidden_state_question_features.npz"
-)
-OUTPUT_METADATA = Path(
-    "data/generated/"
-    "trivia_qa_qwen3_20261024_162539_post_token_hidden_state_metadata.json"
-)
-HIDDEN_STATE_INDEX = 28
-EXPECTED_QUESTIONS = 100
-EXPECTED_ANSWERS = 1000
-EXPECTED_ANSWERS_PER_QUESTION = 10
-HIDDEN_SIZE = 2048
 
 
 def extract_post_token_vector(
@@ -33,6 +20,7 @@ def extract_post_token_vector(
     tokenizer: original.TokenizerProtocol,
     prompt: str,
     answer: str,
+    hidden_state_index: int = -1,
 ) -> tuple[np.ndarray, list[int], int]:
     encoded = tokenizer(
         prompt + answer,
@@ -57,229 +45,291 @@ def extract_post_token_vector(
             use_cache=False,
         )
     hidden_states = output.hidden_states
-    if not isinstance(hidden_states, tuple) or len(hidden_states) <= HIDDEN_STATE_INDEX:
-        raise ValueError("Model did not return hidden state index 28")
-    selected = hidden_states[HIDDEN_STATE_INDEX][0, positions, :].float()
+    if not isinstance(hidden_states, tuple) or not hidden_states:
+        raise ValueError("Model did not return hidden states")
+    try:
+        selected = hidden_states[hidden_state_index][0, positions, :].float()
+    except IndexError as error:
+        raise ValueError(
+            f"Model does not return hidden state index {hidden_state_index}"
+        ) from error
     vector = selected.mean(dim=0).cpu().numpy().astype(np.float32, copy=False)
     del output, hidden_states, model_inputs, selected
-    if vector.shape != (HIDDEN_SIZE,):
+    if vector.ndim != 1 or vector.size == 0:
         raise ValueError(f"Unexpected vector shape: {vector.shape}")
     if not np.isfinite(vector).all():
         raise ValueError("Post-token vector contains non-finite values")
     return vector, positions, int(input_ids.numel())
 
 
-def validate_and_aggregate(
-    answer_features: np.ndarray,
-    question_ids: list[str],
-    records: list[dict[str, Any]],
-    correctness: dict[str, int],
-) -> tuple[np.ndarray, np.ndarray]:
-    if answer_features.shape != (EXPECTED_ANSWERS, HIDDEN_SIZE):
-        raise ValueError(f"Unexpected answer feature shape: {answer_features.shape}")
-    if answer_features.dtype != np.float32:
-        raise ValueError(f"Unexpected answer feature dtype: {answer_features.dtype}")
-    if not np.isfinite(answer_features).all():
-        raise ValueError("Answer features contain non-finite values")
-    if len(question_ids) != EXPECTED_QUESTIONS or len(records) != EXPECTED_ANSWERS:
-        raise ValueError("Unexpected question or answer count")
-    if len(set(question_ids)) != EXPECTED_QUESTIONS:
-        raise ValueError("Question IDs are not unique")
-
-    indices_by_question: dict[str, list[int]] = {qid: [] for qid in question_ids}
-    for row, record in enumerate(records):
-        question_id = record["question_id"]
-        answer_index = record["answer_index"]
-        if question_id not in indices_by_question:
-            raise ValueError(f"Unknown question ID: {question_id}")
-        if answer_index not in range(EXPECTED_ANSWERS_PER_QUESTION):
-            raise ValueError(f"Invalid answer index: {question_id}:{answer_index}")
-        indices_by_question[question_id].append(row)
-    for question_id, rows in indices_by_question.items():
-        answer_indices = sorted(records[row]["answer_index"] for row in rows)
-        if answer_indices != list(range(EXPECTED_ANSWERS_PER_QUESTION)):
-            raise ValueError(f"Incomplete answer mapping for {question_id}")
-
-    question_features = np.empty(
-        (EXPECTED_QUESTIONS, HIDDEN_SIZE), dtype=np.float32
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--generation-file", type=Path, required=True)
+    parser.add_argument("--correctness-file", type=Path)
+    parser.add_argument("--model-dir", type=Path)
+    parser.add_argument("--model-name")
+    parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH)
+    parser.add_argument("--hidden-state-index", type=int)
+    parser.add_argument("--resume", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        experiment_config = load_yaml_config(args.config)
+    except (OSError, ValueError) as error:
+        parser.error(f"Could not load configuration {args.config}: {error}")
+    hidden_state_config = experiment_config.get("hidden_states", {})
+    if not isinstance(hidden_state_config, dict):
+        parser.error("Configuration section 'hidden_states' must be an object")
+    configured_hidden_state_index = hidden_state_config.get("index", -1)
+    if type(configured_hidden_state_index) is not int:
+        parser.error("Configured hidden-state index must be an integer")
+    requested_hidden_state_index = (
+        args.hidden_state_index
+        if args.hidden_state_index is not None
+        else configured_hidden_state_index
     )
-    for question_index, question_id in enumerate(question_ids):
-        rows = indices_by_question[question_id]
-        question_features[question_index] = answer_features[rows].mean(
-            axis=0, dtype=np.float32
-        )
-    if not np.isfinite(question_features).all():
-        raise ValueError("Question features contain non-finite values")
-    if set(question_ids) != set(correctness):
-        raise ValueError("Generation and correctness question IDs do not match")
-    return question_features, np.asarray(
-        [correctness[question_id] for question_id in question_ids],
-        dtype=np.int8,
+    correctness_path = args.correctness_file or args.generation_file.with_name(
+        f"{args.generation_file.stem}_low_temp_correctness.json"
     )
+    base_output_dir = args.output_dir or args.generation_file.parent / "hidden_states"
 
-
-def validate_saved_features(
-    answer_ids: np.ndarray,
-    answer_indices: np.ndarray,
-    answer_features: np.ndarray,
-    question_ids: np.ndarray,
-    question_features: np.ndarray,
-    records: list[dict[str, Any]],
-) -> None:
-    if answer_features.shape != (EXPECTED_ANSWERS, HIDDEN_SIZE):
-        raise ValueError("Saved answer feature shape is invalid")
-    if question_features.shape != (EXPECTED_QUESTIONS, HIDDEN_SIZE):
-        raise ValueError("Saved question feature shape is invalid")
-    if answer_ids.shape != (EXPECTED_ANSWERS,) or answer_indices.shape != (
-        EXPECTED_ANSWERS,
-    ):
-        raise ValueError("Saved answer mapping shapes are invalid")
-    if question_ids.shape != (EXPECTED_QUESTIONS,):
-        raise ValueError("Saved question ID shape is invalid")
-    for row, record in enumerate(records):
-        if str(answer_ids[row]) != record["question_id"]:
-            raise ValueError(f"Saved question mapping mismatch at row {row}")
-        if int(answer_indices[row]) != record["answer_index"]:
-            raise ValueError(f"Saved answer mapping mismatch at row {row}")
-    if not np.isfinite(answer_features).all() or not np.isfinite(
-        question_features
-    ).all():
-        raise ValueError("Saved features contain non-finite values")
-    saved_rows_by_question: dict[str, list[int]] = {
-        str(question_id): [] for question_id in question_ids
-    }
-    for row, question_id in enumerate(answer_ids):
-        saved_rows_by_question[str(question_id)].append(row)
-    for question_index, question_id in enumerate(question_ids):
-        rows = saved_rows_by_question[str(question_id)]
-        recomputed = answer_features[rows].mean(axis=0, dtype=np.float32)
-        if not np.array_equal(recomputed, question_features[question_index]):
-            raise ValueError(
-                f"Saved question aggregation mismatch for {question_id}"
-            )
-
-
-def main() -> None:
-    generation_data = original.load_json(original.INPUT_PATH)
-    question_ids, records, few_shot_prompt = original.load_answer_records(
+    generation_data = original.load_json(args.generation_file)
+    question_ids, generations, few_shot_prompt = original.load_generation_questions(
         generation_data
     )
-    correctness = original.load_correctness(original.CORRECTNESS_PATH)
-    tokenizer, model = original.load_model()
-
-    answer_features: list[np.ndarray] = []
-    answer_positions: list[list[int]] = []
-    input_token_counts: list[int] = []
-    for count, record in enumerate(records, start=1):
-        prompt = original.build_prompt(few_shot_prompt, record["question"])
-        vector, positions, input_token_count = extract_post_token_vector(
-            model, tokenizer, prompt, record["answer"]
+    correctness = original.load_correctness(correctness_path, question_ids)
+    response_counts = [
+        len(generations[qid]["high_temp_generations"]["responses"])
+        for qid in question_ids
+    ]
+    answer_count = sum(response_counts)
+    offsets = np.cumsum([0, *response_counts])
+    model_dir = resolve_model_dir(args.model_dir)
+    model_name = args.model_name or model_dir.name
+    if (
+        not model_name
+        or model_name in {".", ".."}
+        or Path(model_name).name != model_name
+    ):
+        raise ValueError("--model-name must be a non-empty name, not a path")
+    output_dir = base_output_dir / model_name / "post_token"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    tokenizer, model = original.load_model(model_dir)
+    config = model.config
+    hidden_size = getattr(config, "hidden_size", None)
+    if hidden_size is None:
+        hidden_size = getattr(config, "n_embd", None)
+    if type(hidden_size) is not int or hidden_size < 1:
+        raise ValueError("Model config must define hidden size")
+    layer_count = getattr(config, "num_hidden_layers", None)
+    if layer_count is None:
+        layer_count = getattr(config, "n_layer", None)
+    if type(layer_count) is not int or layer_count < 1:
+        raise ValueError("Model config must define layer count")
+    hidden_states = layer_count + 1
+    actual_hidden_state_index = (
+        requested_hidden_state_index
+        if requested_hidden_state_index >= 0
+        else hidden_states + requested_hidden_state_index
+    )
+    if actual_hidden_state_index < 0 or actual_hidden_state_index >= hidden_states:
+        raise ValueError(
+            f"Hidden-state index {requested_hidden_state_index} is invalid for "
+            f"{hidden_states} returned states"
         )
-        answer_features.append(vector)
-        answer_positions.append(positions)
-        input_token_counts.append(input_token_count)
-        if count % 100 == 0:
-            print(f"Extracted {count}/{len(records)} answers")
+    run_config = {
+        "generation_file": str(args.generation_file.resolve()),
+        "generation_file_size": args.generation_file.stat().st_size,
+        "generation_file_mtime_ns": args.generation_file.stat().st_mtime_ns,
+        "correctness_file": str(args.correctness_file.resolve()),
+        "model_dir": str(model_dir),
+        "model_name": model_name,
+        "hidden_state_index": actual_hidden_state_index,
+        "hidden_size": hidden_size,
+        "answer_counts": response_counts,
+    }
+    checkpoint = QuestionCheckpoint(
+        output_dir / "checkpoint.json", question_ids, run_config, args.resume
+    )
+    feature_path = output_dir / "answer_features.npy"
+    question_feature_path = output_dir / "question_features.npy"
+    dispersion_path = output_dir / "question_dispersion.npy"
+    answer_indices_path = output_dir / "answer_indices.npy"
+    answer_counts_path = output_dir / "answer_counts.npy"
+    ids_path = output_dir / "question_ids.npy"
+    labels_path = output_dir / "question_correct.npy"
+    array_paths = (
+        feature_path,
+        question_feature_path,
+        dispersion_path,
+        answer_indices_path,
+        answer_counts_path,
+        ids_path,
+        labels_path,
+    )
+    if not checkpoint.resuming_existing_state and not args.resume:
+        existing = [str(path) for path in array_paths if path.exists()]
+        if existing:
+            raise FileExistsError(
+                f"Output arrays already exist; pass --resume or choose another "
+                f"--output-dir: {existing}"
+            )
+    answer_features = open_memmap(
+        feature_path,
+        (answer_count, hidden_size),
+        np.float32,
+        checkpoint.resuming_existing_state,
+    )
+    question_features = open_memmap(
+        question_feature_path,
+        (len(question_ids), hidden_size),
+        np.float32,
+        checkpoint.resuming_existing_state,
+    )
+    dispersions = open_memmap(
+        dispersion_path,
+        (len(question_ids),),
+        np.float32,
+        checkpoint.resuming_existing_state,
+    )
+    answer_indices = open_memmap(
+        answer_indices_path,
+        (answer_count,),
+        np.int32,
+        checkpoint.resuming_existing_state,
+    )
+    if not checkpoint.resuming_existing_state:
+        np.save(ids_path, np.asarray(question_ids, dtype=f"<U{max(map(len, question_ids))}"))
+        np.save(labels_path, np.asarray([correctness[qid] for qid in question_ids], dtype=np.int8))
+        np.save(answer_counts_path, np.asarray(response_counts, dtype=np.int64))
+    else:
+        if (
+            not ids_path.exists()
+            or not labels_path.exists()
+            or not answer_counts_path.exists()
+        ):
+            raise FileNotFoundError(
+                "Question ID, label, or answer-count sidecar is missing"
+            )
+        if (
+            np.load(ids_path, allow_pickle=False).astype(str).tolist()
+            != question_ids
+        ):
+            raise ValueError("Saved question IDs do not match current inputs")
+        if not np.array_equal(
+            np.load(labels_path, allow_pickle=False),
+            [correctness[qid] for qid in question_ids],
+        ):
+            raise ValueError("Saved correctness labels do not match current inputs")
+        if not np.array_equal(
+            np.load(answer_counts_path, allow_pickle=False), response_counts
+        ):
+            raise ValueError("Saved answer counts do not match current inputs")
 
-    answer_array = np.stack(answer_features).astype(np.float32, copy=False)
-    question_array, correct_array = validate_and_aggregate(
-        answer_array, question_ids, records, correctness
-    )
-    answer_ids = np.asarray([record["question_id"] for record in records])
-    answer_indices = np.asarray(
-        [record["answer_index"] for record in records], dtype=np.int64
-    )
-    question_id_array = np.asarray(question_ids)
-    OUTPUT_FEATURES.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(
-        OUTPUT_FEATURES,
-        features=answer_array,
-        question_id=answer_ids,
-        answer_index=answer_indices,
-        answer_token_positions=np.asarray(answer_positions, dtype=object),
-        input_token_count=np.asarray(input_token_counts, dtype=np.int32),
-    )
-    np.savez_compressed(
-        OUTPUT_QUESTIONS,
-        features=question_array,
-        question_id=question_id_array,
-        correct=correct_array,
-    )
-
-    with np.load(OUTPUT_FEATURES, allow_pickle=True) as saved_answers, np.load(
-        OUTPUT_QUESTIONS
-    ) as saved_questions:
-        validate_saved_features(
-            saved_answers["question_id"],
-            saved_answers["answer_index"],
-            saved_answers["features"],
-            saved_questions["question_id"],
-            saved_questions["features"],
-            records,
-        )
-
-    dispersions: list[float] = []
-    print("\nQuestion dispersion")
-    print("question_id,dispersion")
+    details_dir = output_dir / "question_details"
+    details_dir.mkdir(exist_ok=True)
     for question_index, question_id in enumerate(question_ids):
-        rows = [
-            row
-            for row, record in enumerate(records)
-            if record["question_id"] == question_id
-        ]
-        distances = np.linalg.norm(
-            answer_array[rows] - question_array[question_index],
-            axis=1,
-        ).astype(np.float32)
-        dispersion = float(np.mean(distances, dtype=np.float32))
+        if checkpoint.is_completed(question_index):
+            continue
+        start, stop = int(offsets[question_index]), int(offsets[question_index + 1])
+        entry = generations[question_id]
+        responses = entry["high_temp_generations"]["responses"]
+        prompt = original.build_prompt(
+            few_shot_prompt, entry["question"]
+        )
+        details_path = details_dir / f"{question_index:08d}.jsonl"
+        temporary_path = details_path.with_name(details_path.name + ".tmp")
+        with temporary_path.open("w", encoding="utf-8") as details_file:
+                for answer_index, response in enumerate(responses):
+                    vector, positions, input_token_count = extract_post_token_vector(
+                        model,
+                        tokenizer,
+                        prompt,
+                        response["response"],
+                        actual_hidden_state_index,
+                    )
+                    if vector.shape != (hidden_size,):
+                        raise ValueError(f"Unexpected vector shape for {question_id}")
+                    answer_features[start + answer_index] = vector
+                    answer_indices[start + answer_index] = answer_index
+                    details_file.write(
+                        json.dumps(
+                            {
+                                "answer_index": answer_index,
+                                "answer_token_positions": positions,
+                                "input_token_count": input_token_count,
+                            }
+                        )
+                        + "\n"
+                    )
+        question_features[question_index] = mean_rows(
+            answer_features, start, stop
+        )
+        distance_sum = 0.0
+        for offset in range(start, stop, 64):
+            vectors = np.asarray(
+                answer_features[offset : min(offset + 64, stop)],
+                dtype=np.float64,
+            )
+            distances = np.linalg.norm(
+                vectors - question_features[question_index], axis=1
+            )
+            distance_sum += float(distances.sum(dtype=np.float64))
+        dispersion = distance_sum / (stop - start)
         if not np.isfinite(dispersion) or dispersion < 0:
             raise ValueError(f"Invalid dispersion for {question_id}")
-        dispersions.append(dispersion)
-        print(f"{question_id},{dispersion:.9f}")
+        dispersions[question_index] = dispersion
+        for array in (
+            answer_features,
+            question_features,
+            dispersions,
+            answer_indices,
+        ):
+            array.flush()
+        temporary_path.replace(details_path)
+        checkpoint.mark_completed(question_index)
+        print(
+            f"Completed question {question_index + 1}/{len(question_ids)}: "
+            f"{question_id}"
+        )
 
-    dispersion_array = np.asarray(dispersions, dtype=np.float32)
-    print("\nSummary statistics")
-    print(f"questions_processed: {len(dispersion_array)}")
-    print(f"min: {float(np.min(dispersion_array)):.9f}")
-    print(f"max: {float(np.max(dispersion_array)):.9f}")
-    print(f"mean: {float(np.mean(dispersion_array, dtype=np.float32)):.9f}")
-    print(f"median: {float(np.median(dispersion_array)):.9f}")
-    print(f"std: {float(np.std(dispersion_array, dtype=np.float32)):.9f}")
-    print("validation_failures: 0")
-    print(f"Saved per-answer features to {OUTPUT_FEATURES}")
-    print(f"Saved question features to {OUTPUT_QUESTIONS}")
-    print(f"Saved metadata to {OUTPUT_METADATA}")
-
+    values = np.asarray(dispersions, dtype=np.float32)
     metadata = {
-        "source_script": "extract_hidden_state_features.py",
-        "input_file": str(original.INPUT_PATH),
-        "model": "Qwen3-1.7B",
+        "source_script": "evaluate_post_token_hidden_state_dispersion.py",
+        "input_file": str(args.generation_file),
+        "model": model_name,
+        "model_path": str(model_dir),
+        "model_revision": getattr(config, "_commit_hash", None),
         "quantization": "4-bit NF4 with double quantization",
         "compute_dtype": "float16",
         "device_map": "auto",
-        "hidden_state_index": HIDDEN_STATE_INDEX,
-        "hidden_size": HIDDEN_SIZE,
+        "hidden_state_index": actual_hidden_state_index,
+        "hidden_size": hidden_size,
         "position_alignment": "hidden state at selected answer token position p",
         "pooling": "mean over selected answer-token hidden states",
-        "num_questions": EXPECTED_QUESTIONS,
-        "num_answers": EXPECTED_ANSWERS,
-        "answer_feature_shape": list(answer_array.shape),
-        "question_feature_shape": list(question_array.shape),
-        "answer_feature_dtype": str(answer_array.dtype),
-        "question_feature_dtype": str(question_array.dtype),
+        "question_indexing": "lexicographically sorted question IDs",
+        "num_questions": len(question_ids),
+        "num_answers": answer_count,
+        "answer_feature_shape": list(answer_features.shape),
+        "question_feature_shape": list(question_features.shape),
+        "answer_feature_dtype": str(answer_features.dtype),
+        "question_feature_dtype": str(question_features.dtype),
         "validation_failures": 0,
+        "resume_checkpoint": str(output_dir / "checkpoint.json"),
         "dispersion": {
-            "min": float(np.min(dispersion_array)),
-            "max": float(np.max(dispersion_array)),
-            "mean": float(np.mean(dispersion_array, dtype=np.float32)),
-            "median": float(np.median(dispersion_array)),
-            "std": float(np.std(dispersion_array, dtype=np.float32)),
+            "min": float(values.min()),
+            "max": float(values.max()),
+            "mean": float(values.mean(dtype=np.float32)),
+            "median": float(np.median(values)),
+            "std": float(values.std(dtype=np.float32)),
         },
     }
-    OUTPUT_METADATA.write_text(
-        json.dumps(metadata, indent=2, allow_nan=False) + "\n",
-        encoding="utf-8",
+    (output_dir / "metadata.json").write_text(
+        json.dumps(metadata, indent=2, allow_nan=False) + "\n", encoding="utf-8"
     )
+    print(f"Saved answer features to {feature_path}")
+    print(f"Saved question features to {question_feature_path}")
+    print(f"Saved extraction metadata to {output_dir / 'metadata.json'}")
 
 
 if __name__ == "__main__":

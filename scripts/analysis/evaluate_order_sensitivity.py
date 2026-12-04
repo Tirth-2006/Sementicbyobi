@@ -6,16 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-
-
-DEFAULT_INPUT = Path(
-    "data/generated/trivia_qa_qwen3_20261024_162539_clusters.json"
-)
-DEFAULT_OUTPUT = Path(
-    "data/generated/trivia_qa_qwen3_20261024_162539_order_sensitivity.json"
-)
-DEFAULT_PERMUTATIONS = 1000
-DEFAULT_SEED = 20261102
+from uncertainty.config import DEFAULT_CONFIG_PATH, load_yaml_config
 
 
 def canonical_partition(clusters: list[list[int]]) -> tuple[tuple[int, ...], ...]:
@@ -181,17 +172,39 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Measure clustering and entropy sensitivity to answer order"
     )
-    parser.add_argument("--input", type=Path, default=DEFAULT_INPUT)
-    parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument("--input", type=Path, required=True)
+    parser.add_argument("--output", type=Path)
     parser.add_argument(
-        "--permutations",
-        type=int,
-        default=DEFAULT_PERMUTATIONS,
-        help="Number of shuffled orders per question",
+        "--permutations", type=int, help="Number of shuffled orders per question"
     )
-    parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    parser.add_argument("--seed", type=int)
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH)
     args = parser.parse_args()
-    if args.permutations <= 0:
+    try:
+        config = load_yaml_config(args.config)
+        settings = config.get("evaluation", {})
+    except (OSError, ValueError) as error:
+        parser.error(f"Could not load configuration {args.config}: {error}")
+    if not isinstance(settings, dict):
+        parser.error("Configuration section 'evaluation' must be an object")
+    permutations = (
+        args.permutations
+        if args.permutations is not None
+        else settings.get("order_permutations")
+    )
+    seed = (
+        args.seed
+        if args.seed is not None
+        else settings.get("analysis_random_seed")
+    )
+    if type(permutations) is not int or permutations < 1:
+        parser.error("Configured order permutation count must be positive")
+    if type(seed) is not int:
+        parser.error("Configured analysis random seed must be an integer")
+    output_path = args.output or args.input.with_name(
+        f"{args.input.stem.removesuffix('_clusters')}_order_sensitivity.json"
+    )
+    if permutations <= 0:
         raise ValueError("--permutations must be positive")
 
     with args.input.open("r", encoding="utf-8") as input_file:
@@ -200,9 +213,9 @@ def main() -> None:
     if not isinstance(questions, dict) or not questions:
         raise ValueError("Input must contain a non-empty 'questions' object")
 
-    rng = np.random.default_rng(args.seed)
+    rng = np.random.default_rng(seed)
     question_results = [
-        summarize_question(record, question_id, args.permutations, rng)
+        summarize_question(record, question_id, permutations, rng)
         for question_id, record in questions.items()
         if isinstance(record, dict)
     ]
@@ -215,7 +228,7 @@ def main() -> None:
     all_changed = sum(
         result["changed_clusterings"] for result in question_results
     )
-    total_runs = len(question_results) * args.permutations
+    total_runs = len(question_results) * permutations
     entropy_ranges = [
         result["entropy_nats"]["maximum"] - result["entropy_nats"]["minimum"]
         for result in question_results
@@ -224,8 +237,8 @@ def main() -> None:
         "metadata": {
             "input_file": str(args.input),
             "num_questions": len(question_results),
-            "permutations_per_question": args.permutations,
-            "seed": args.seed,
+            "permutations_per_question": permutations,
+            "seed": seed,
             "nli_rerun": False,
             "method": "saved_pairwise_decisions_with_greedy_complete_linkage",
         },
@@ -242,8 +255,8 @@ def main() -> None:
         },
         "questions": question_results,
     }
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    with args.output.open("w", encoding="utf-8") as output_file:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open("w", encoding="utf-8") as output_file:
         json.dump(output, output_file, indent=2)
         output_file.write("\n")
 
@@ -256,7 +269,7 @@ def main() -> None:
     print(f"Overall changed-clustering rate: {all_changed / total_runs:.6f}")
     print(f"Mean entropy range: {np.mean(entropy_ranges):.6f} nats")
     print(f"Maximum entropy range: {np.max(entropy_ranges):.6f} nats")
-    print(f"Saved results to: {args.output}")
+    print(f"Saved results to: {output_path}")
 
 
 if __name__ == "__main__":

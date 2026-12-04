@@ -1,8 +1,11 @@
-"""Teacher-force saved Qwen answers to estimate sequence likelihoods."""
+"""Teacher-force saved answers to estimate local-model sequence likelihoods."""
+import argparse
 import json
 from pathlib import Path
 from typing import Any
 
+from uncertainty.config import resolve_model_dir
+from uncertainty.hidden_states.checkpoint import QuestionCheckpoint
 from uncertainty.models import load_quantized_causal_lm
 from uncertainty.token_uncertainty.teacher_forcing import (
     build_prompt,
@@ -13,22 +16,14 @@ from uncertainty.token_uncertainty.teacher_forcing import (
 )
 
 
-INPUT_PATH = Path("data/generated/trivia_qa_qwen3_20261024_162539.json")
-CLUSTERS_PATH = Path(
-    "data/generated/trivia_qa_qwen3_20261024_162539_clusters.json"
-)
-OUTPUT_PATH = Path(
-    "data/generated/trivia_qa_qwen3_20261024_162539_teacher_forced_scores.json"
-)
-EXPECTED_QUESTIONS = 100
-EXPECTED_ANSWERS = 1000
-
-
-def load_inputs() -> tuple[dict[str, Any], dict[str, Any]]:
+def load_inputs(
+    input_path: Path,
+    clusters_path: Path,
+) -> tuple[dict[str, Any], dict[str, Any]]:
     """Load saved generations and existing semantic clusters."""
-    with INPUT_PATH.open("r", encoding="utf-8") as input_file:
+    with input_path.open("r", encoding="utf-8") as input_file:
         generations = json.load(input_file)
-    with CLUSTERS_PATH.open("r", encoding="utf-8") as input_file:
+    with clusters_path.open("r", encoding="utf-8") as input_file:
         clusters = json.load(input_file)
     if not isinstance(generations.get("generations"), dict):
         raise ValueError("Generation file must contain a generations object")
@@ -39,25 +34,86 @@ def load_inputs() -> tuple[dict[str, Any], dict[str, Any]]:
     return generations, clusters
 
 
-def main() -> None:
-    generations, cluster_data = load_inputs()
-    few_shot_prompt = generations["metadata"].get("few_shot_prompt")
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(
+        description="Score saved answers with a selected local causal model"
+    )
+    parser.add_argument("--input", type=Path, required=True)
+    parser.add_argument("--clusters", type=Path)
+    parser.add_argument("--model-dir", type=Path)
+    parser.add_argument("--model-name")
+    parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--resume", action="store_true")
+    args = parser.parse_args(argv)
+    clusters_path = args.clusters or args.input.with_name(
+        f"{args.input.stem}_clusters.json"
+    )
+
+    generations, cluster_data = load_inputs(args.input, clusters_path)
+    few_shot_prompt = generations.get("metadata", {}).get("few_shot_prompt")
     if not isinstance(few_shot_prompt, str):
         raise ValueError("Saved metadata does not contain few_shot_prompt")
+    question_ids = sorted(generations["generations"])
+    if not question_ids:
+        raise ValueError("Generation file contains no questions")
 
-    tokenizer, model, model_dir = load_quantized_causal_lm()
+    model_dir = resolve_model_dir(args.model_dir)
+    model_name = args.model_name or model_dir.name
+    if (
+        not model_name
+        or model_name in {".", ".."}
+        or Path(model_name).name != model_name
+    ):
+        raise ValueError("--model-name must be a non-empty name, not a path")
+    output_dir = (args.output_dir or args.input.parent / "teacher_forced") / model_name
+    question_output_dir = output_dir / "questions"
+    question_output_dir.mkdir(parents=True, exist_ok=True)
+    output_path = output_dir / "teacher_forced_scores.json"
+    run_config = {
+        "input": str(args.input.resolve()),
+        "input_size": args.input.stat().st_size,
+        "input_mtime_ns": args.input.stat().st_mtime_ns,
+        "clusters": str(clusters_path.resolve()),
+        "clusters_size": clusters_path.stat().st_size,
+        "clusters_mtime_ns": clusters_path.stat().st_mtime_ns,
+        "model_dir": str(model_dir),
+        "model_name": model_name,
+    }
+    checkpoint = QuestionCheckpoint(
+        output_dir / "checkpoint.json", question_ids, run_config, args.resume
+    )
+    tokenizer, model, _ = load_quantized_causal_lm(model_dir)
 
-    questions_output: dict[str, Any] = {}
     total_answers = 0
     failures: list[dict[str, Any]] = []
-    for question_id, record in generations["generations"].items():
+    for question_index, question_id in enumerate(question_ids):
+        question_path = question_output_dir / f"{question_index:08d}.json"
+        if checkpoint.is_completed(question_index):
+            with question_path.open(encoding="utf-8") as file:
+                cached = json.load(file)
+            for result in cached["answers"]:
+                total_answers += 1
+                if "scoring_failure" in result:
+                    failures.append(
+                        {
+                            "question_id": question_id,
+                            "answer_index": result["index"],
+                            **result["scoring_failure"],
+                        }
+                    )
+            continue
+        record = generations["generations"][question_id]
         question_record = cluster_data["questions"][question_id]
         question = record.get("question")
         responses = record.get("high_temp_generations", {}).get("responses")
-        if not isinstance(question, str) or not isinstance(responses, list):
+        if (
+            not isinstance(question, str)
+            or not isinstance(responses, list)
+            or not responses
+        ):
             raise ValueError(f"Invalid generation record for {question_id!r}")
-        if len(responses) != 10:
-            raise ValueError(f"{question_id!r} does not contain 10 answers")
+        if len(responses) != len(question_record.get("responses", [])):
+            raise ValueError(f"Generation and cluster answer counts differ for {question_id!r}")
 
         prompt = build_prompt(few_shot_prompt, question)
         answer_results: list[dict[str, Any]] = []
@@ -91,9 +147,7 @@ def main() -> None:
                 )
             answer_results.append(result)
 
-        successful = [
-            result for result in answer_results if "raw_text_only" in result
-        ]
+        successful = [result for result in answer_results if "raw_text_only" in result]
         if len(successful) != len(answer_results):
             raw_status = "failed"
         else:
@@ -149,71 +203,82 @@ def main() -> None:
                 "eos_inclusive_cluster_probabilities": eos_cluster_weights,
             }
 
-        questions_output[question_id] = {
+        question_output = {
             "question": question,
             "reconstructed_prompt": prompt,
             "answers": answer_results,
             "validation": raw_status,
         }
-
-    if len(questions_output) != EXPECTED_QUESTIONS or total_answers != EXPECTED_ANSWERS:
-        raise ValueError(
-            f"Expected {EXPECTED_QUESTIONS} questions and {EXPECTED_ANSWERS} answers; "
-            f"found {len(questions_output)} and {total_answers}"
+        temporary_path = question_path.with_name(question_path.name + ".tmp")
+        temporary_path.write_text(
+            json.dumps(question_output, ensure_ascii=False) + "\n",
+            encoding="utf-8",
         )
+        temporary_path.replace(question_path)
+        checkpoint.mark_completed(question_index)
 
-    output = {
-        "metadata": {
-            "input_file": str(INPUT_PATH),
-            "clusters_file": str(CLUSTERS_PATH),
-            "model_dir": str(model_dir),
-            "quantization": "4-bit NF4 with float16 compute",
-            "prompt_format": "saved raw few-shot prompt plus Question/Answer text",
-            "probability_convention": "raw model softmax, not top-k/top-p filtered",
-            "primary_scoring": "saved answer text without EOS",
-            "eos_sensitivity": (
-                "EOS included as sensitivity analysis; original EOS emission is unknown"
-            ),
-            "length_normalization": (
-                "mean answer-token log probability; not claimed as exact paper reproduction"
-            ),
-            "num_questions": len(questions_output),
-            "num_answers": total_answers,
-            "failure_count": len(failures),
-        },
-        "validation": {
-            "all_answers_scored": not failures,
-            "all_scores_finite": not failures,
-            "normalized_weights_sum_to_one": not failures,
-            "cluster_probabilities_sum_to_one": not failures,
-            "entropies_finite_nonnegative": not failures,
-            "embedded_newline_answers": [
-                {
-                    "question_id": question_id,
-                    "answer_index": answer["index"],
-                    "response": answer["response"],
-                }
-                for question_id, question in questions_output.items()
-                for answer in question["answers"]
-                if "\n" in answer["response"]
-            ],
-        },
-        "failures": failures,
-        "questions": questions_output,
+    answer_count = sum(
+        len(generations["generations"][question_id]["high_temp_generations"]["responses"])
+        for question_id in question_ids
+    )
+    if total_answers != answer_count:
+        raise ValueError(f"Expected {answer_count} answers, found {total_answers}")
+    output_metadata = {
+        "input_file": str(args.input),
+        "clusters_file": str(args.clusters),
+        "model_dir": str(model_dir),
+        "model_name": model_name,
+        "model_revision": getattr(model.config, "_commit_hash", None),
+        "quantization": "4-bit NF4 with float16 compute",
+        "prompt_format": "saved raw few-shot prompt plus Question/Answer text",
+        "probability_convention": "raw model softmax, not top-k/top-p filtered",
+        "primary_scoring": "saved answer text without EOS",
+        "eos_sensitivity": (
+            "EOS included as sensitivity analysis; original EOS emission is unknown"
+        ),
+        "length_normalization": (
+            "mean answer-token log probability; not claimed as exact paper reproduction"
+        ),
+        "num_questions": len(question_ids),
+        "num_answers": total_answers,
+        "failure_count": len(failures),
+        "question_indexing": "lexicographically sorted question IDs",
+        "resume_checkpoint": str(output_dir / "checkpoint.json"),
     }
-    OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with OUTPUT_PATH.open("w", encoding="utf-8") as output_file:
-        json.dump(output, output_file, indent=2, ensure_ascii=False)
-        output_file.write("\n")
+    output_validation = {
+        "all_answers_scored": not failures,
+        "all_scores_finite": not failures,
+        "normalized_weights_sum_to_one": not failures,
+        "cluster_probabilities_sum_to_one": not failures,
+        "entropies_finite_nonnegative": not failures,
+    }
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary_output = output_path.with_name(output_path.name + ".tmp")
+    with temporary_output.open("w", encoding="utf-8") as output_file:
+        output_file.write(
+            '{"metadata":'
+            + json.dumps(output_metadata, ensure_ascii=False)
+            + ',"validation":'
+            + json.dumps(output_validation)
+            + ',"failures":'
+            + json.dumps(failures, ensure_ascii=False)
+            + ',"questions":{'
+        )
+        for question_index, question_id in enumerate(question_ids):
+            if question_index:
+                output_file.write(",")
+            output_file.write(json.dumps(question_id, ensure_ascii=False) + ":")
+            with (question_output_dir / f"{question_index:08d}.json").open(
+                encoding="utf-8"
+            ) as file:
+                output_file.write(file.read().strip())
+        output_file.write("}}\n")
+    temporary_output.replace(output_path)
 
-    print(f"Questions scored: {len(questions_output)}")
+    print(f"Questions scored: {len(question_ids)}")
     print(f"Answers scored: {total_answers}")
     print(f"Scoring failures: {len(failures)}")
-    print(
-        "Embedded-newline answers: "
-        f"{len(output['validation']['embedded_newline_answers'])}"
-    )
-    print(f"Saved scores to: {OUTPUT_PATH}")
+    print(f"Saved scores to: {output_path}")
 
 
 if __name__ == "__main__":

@@ -11,21 +11,16 @@ from pathlib import Path
 
 from uncertainty.evaluation.correctness import evaluate_sampled_dataset
 
-DEFAULT_INPUT = Path(
-    "data/generated/trivia_qa_qwen3_20261024_162539_clusters.json"
-)
-DEFAULT_OUTPUT = Path(
-    "data/generated/trivia_qa_qwen3_20261024_162539_correctness_f1.json"
-)
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Evaluate generated answers against TriviaQA references"
     )
-    parser.add_argument("--input", type=Path, default=DEFAULT_INPUT)
-    parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument("--input", type=Path, required=True)
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args()
+    output_path = args.output or args.input.with_name(
+        f"{args.input.stem}_correctness_f1.json"
+    )
 
     with args.input.open("r", encoding="utf-8") as file:
         dataset = json.load(file)
@@ -33,8 +28,8 @@ def main() -> None:
         raise ValueError(f"Input JSON must contain an object: {args.input}")
 
     results = evaluate_sampled_dataset(dataset)
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    with args.output.open("w", encoding="utf-8") as file:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open("w", encoding="utf-8") as file:
         json.dump(results, file, indent=2, ensure_ascii=False)
 
     total_responses = sum(
@@ -52,7 +47,7 @@ def main() -> None:
     print(f"Evaluated {results['metadata']['num_questions']} questions")
     print(f"Exact-match responses: {total_exact_matches}/{total_responses}")
     print(f"Mean token F1: {total_f1 / total_responses:.4f}")
-    print(f"Saved results to: {args.output}")
+    print(f"Saved results to: {output_path}")
 
 
 if __name__ == "__main__":

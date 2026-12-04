@@ -1,11 +1,43 @@
-defaults:
-  - ../default
 experiment: hidden_state_probes
+model:
+  name: local-causal-lm
+  quantization: 4bit_nf4_double
+  device_map: auto
+generation:
+  temperature_low: 0.1
+  temperature_high: 1.0
+  top_p: 0.8
+  top_k: 20
+  num_generations: 10
+  max_new_tokens: 64
+  do_sample: true
+data:
+  dataset: trivia_qa
+  split: validation
+  num_questions: 100
+  few_shot_examples: 5
+  random_seed: 42
+  nested_sample_prefix_size: 100
+semantic:
+  nli_model: cross-encoder/nli-deberta-v3-small
+  entailment_threshold: 0.5
 hidden_states:
-  index: 28
+  index: -1
   pooling: mean
   predictor_alignment: p_minus_1
 evaluation:
-  outer_folds: 2
-  inner_folds: 2
+  random_seed: 20261106
+  metric_random_seed: 20261031
+  analysis_random_seed: 20261102
+  outer_folds: 5
+  inner_folds: 5
+  outer_repeats: 5
   regularization_grid: [0.1, 1.0]
+  classification_threshold: 0.5
+  bootstrap_resamples: 100
+  metric_bootstrap_resamples: 20000
+  metric_random_simulations: 20000
+  permutation_resamples: 100000
+  order_permutations: 1000
+  manual_review_pairs: 50
+output_dir: results

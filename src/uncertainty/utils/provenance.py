@@ -1,10 +1,4 @@
-"""Record checkpoint and environment provenance for reproducibility.
-
-The original Qwen3-1.7B checkpoint revision/hash was never recorded. This
-module lets anyone (including the original author, on the original machine)
-fingerprint a local model directory and the Python environment so the details
-can be stored next to results.
-"""
+"""Record checkpoint and environment provenance for reproducibility."""
 from __future__ import annotations
 
 import hashlib
@@ -86,7 +80,7 @@ def collect_environment() -> dict[str, Any]:
 
 
 def build_provenance_record(
-    model_dir: str | os.PathLike, model_name: str = "Qwen3-1.7B"
+    model_dir: str | os.PathLike, model_name: str | None = None
 ) -> dict[str, Any]:
     """Provenance record to store beside experiment outputs.
 
@@ -99,7 +93,7 @@ def build_provenance_record(
     revision = root.name if root.parent.name == "snapshots" else None
     return {
         "recorded_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "model_name": model_name,
+        "model_name": model_name or root.name,
         "model_dir_name": root.name,
         "hf_snapshot_revision": revision,
         "files": hash_model_directory(root),

@@ -2,7 +2,7 @@
 
 Usage (from the repository root)::
 
-    export UNCERTAINTY_MODEL_DIR=/path/to/Qwen3-1.7B
+    export UNCERTAINTY_MODEL_DIR=/path/to/local-model
     python scripts/utils/record_model_provenance.py
 
 Writes ``results/provenance/model_provenance.json`` (small; safe to commit).
@@ -15,18 +15,18 @@ from pathlib import Path
 from uncertainty.config import resolve_model_dir
 from uncertainty.utils.provenance import write_provenance
 
-DEFAULT_OUTPUT = Path("results/provenance/model_provenance.json")
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--model-dir", default=None, help="Overrides UNCERTAINTY_MODEL_DIR")
-    parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args()
 
     model_dir = resolve_model_dir(args.model_dir)
-    record = write_provenance(model_dir, args.output)
-    print(f"Hashed {len(record['files'])} files; saved to {args.output}")
+    output_path = args.output or Path("results/provenance") / (
+        f"{model_dir.name}_model_provenance.json"
+    )
+    record = write_provenance(model_dir, output_path)
+    print(f"Hashed {len(record['files'])} files; saved to {output_path}")
 
 
 if __name__ == "__main__":

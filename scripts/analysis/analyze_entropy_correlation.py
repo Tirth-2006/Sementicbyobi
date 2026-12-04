@@ -1,22 +1,13 @@
 """Analyze question-level Spearman associations for semantic entropy."""
 
 import csv
+import argparse
 import json
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-
-
-INPUT_PATH = Path(
-    "data/generated/trivia_qa_qwen3_20261024_162539_entropy_accuracy_f1.csv"
-)
-OUTPUT_PATH = Path(
-    "data/generated/trivia_qa_qwen3_20261024_162539_spearman_results.json"
-)
-BOOTSTRAP_RESAMPLES = 20_000
-PERMUTATION_RESAMPLES = 100_000
-RANDOM_SEED = 20261031
+from uncertainty.config import DEFAULT_CONFIG_PATH, load_yaml_config
 
 
 def average_ranks(values: np.ndarray) -> np.ndarray:
@@ -120,8 +111,8 @@ def load_observations(path: Path) -> tuple[list[str], np.ndarray, np.ndarray, np
 
         rows = list(reader)
 
-    if len(rows) != 100:
-        raise ValueError(f"Expected 100 question rows, found {len(rows)}")
+    if len(rows) < 2:
+        raise ValueError("At least two question rows are required for correlation")
 
     question_ids = [row["question_id"] for row in rows]
     if any(not question_id or not question_id.strip() for question_id in question_ids):
@@ -148,48 +139,92 @@ def load_observations(path: Path) -> tuple[list[str], np.ndarray, np.ndarray, np
     return question_ids, entropy, accuracy, mean_f1
 
 
-def analyze_pair(x: np.ndarray, y: np.ndarray, seed_offset: int) -> dict[str, Any]:
+def analyze_pair(
+    x: np.ndarray,
+    y: np.ndarray,
+    seed_offset: int,
+    *,
+    bootstrap_resamples: int,
+    permutation_resamples: int,
+    random_seed: int,
+) -> dict[str, Any]:
     rho = spearman_rho(x, y)
     confidence_interval, valid_bootstrap = bootstrap_interval(
-        x, y, BOOTSTRAP_RESAMPLES, RANDOM_SEED + seed_offset
+        x, y, bootstrap_resamples, random_seed + seed_offset
     )
     p_value = permutation_p_value(
-        x, y, rho, PERMUTATION_RESAMPLES, RANDOM_SEED + 10_000 + seed_offset
+        x, y, rho, permutation_resamples, random_seed + 10_000 + seed_offset
     )
     return {
         "spearman_rho": rho,
         "two_sided_permutation_p_value": p_value,
         "confidence_interval_95_percentile_bootstrap": confidence_interval,
-        "requested_bootstrap_resamples": BOOTSTRAP_RESAMPLES,
+        "requested_bootstrap_resamples": bootstrap_resamples,
         "valid_bootstrap_resamples": valid_bootstrap,
-        "invalid_bootstrap_resamples": BOOTSTRAP_RESAMPLES - valid_bootstrap,
+        "invalid_bootstrap_resamples": bootstrap_resamples - valid_bootstrap,
     }
 
 
-def main() -> None:
-    question_ids, entropy, accuracy, mean_f1 = load_observations(INPUT_PATH)
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--input", type=Path, required=True)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH)
+    args = parser.parse_args(argv)
+    try:
+        config = load_yaml_config(args.config)
+        settings = config.get("evaluation", {})
+    except (OSError, ValueError) as error:
+        parser.error(f"Could not load configuration {args.config}: {error}")
+    if not isinstance(settings, dict):
+        parser.error("Configuration section 'evaluation' must be an object")
+    bootstrap_resamples = settings.get("metric_bootstrap_resamples")
+    permutation_resamples = settings.get("permutation_resamples")
+    random_seed = settings.get("metric_random_seed")
+    if (
+        type(bootstrap_resamples) is not int
+        or bootstrap_resamples < 1
+        or type(permutation_resamples) is not int
+        or permutation_resamples < 1
+        or type(random_seed) is not int
+    ):
+        parser.error("Configured statistical counts and seed must be positive integers")
+    output_path = args.output or args.input.with_name(
+        f"{args.input.stem}_spearman_results.json"
+    )
+    question_ids, entropy, accuracy, mean_f1 = load_observations(args.input)
     results = {
-        "input_csv": str(INPUT_PATH),
+        "input_csv": str(args.input),
         "n_questions": len(question_ids),
         "method": {
             "correlation": "Spearman rank correlation with average ranks for ties",
             "p_value": "Two-sided Monte Carlo permutation test; plus-one correction",
-            "permutation_resamples": PERMUTATION_RESAMPLES,
+            "permutation_resamples": permutation_resamples,
             "confidence_interval": "Paired question-level percentile bootstrap, 95%",
-            "bootstrap_resamples": BOOTSTRAP_RESAMPLES,
-            "random_seed": RANDOM_SEED,
+            "bootstrap_resamples": bootstrap_resamples,
+            "random_seed": random_seed,
         },
-        "semantic_entropy_vs_question_accuracy": analyze_pair(entropy, accuracy, 1),
-        "semantic_entropy_vs_mean_token_f1": analyze_pair(entropy, mean_f1, 2),
+        "semantic_entropy_vs_question_accuracy": analyze_pair(
+            entropy, accuracy, 1,
+            bootstrap_resamples=bootstrap_resamples,
+            permutation_resamples=permutation_resamples,
+            random_seed=random_seed,
+        ),
+        "semantic_entropy_vs_mean_token_f1": analyze_pair(
+            entropy, mean_f1, 2,
+            bootstrap_resamples=bootstrap_resamples,
+            permutation_resamples=permutation_resamples,
+            random_seed=random_seed,
+        ),
     }
 
-    OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with OUTPUT_PATH.open("w", encoding="utf-8") as output_file:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open("w", encoding="utf-8") as output_file:
         json.dump(results, output_file, indent=2, allow_nan=False)
         output_file.write("\n")
 
     print(json.dumps(results, indent=2))
-    print(f"Saved results to: {OUTPUT_PATH}")
+    print(f"Saved results to: {output_path}")
 
 
 if __name__ == "__main__":

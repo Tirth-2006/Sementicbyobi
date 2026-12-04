@@ -57,4 +57,4 @@ def test_environment_lists_tracked_packages():
 def test_write_provenance_creates_json(fake_model, tmp_path):
     out = tmp_path / "nested" / "prov.json"
     write_provenance(fake_model, out)
-    assert json.loads(out.read_text())["model_name"] == "Qwen3-1.7B"
+    assert json.loads(out.read_text())["model_name"] == fake_model.name

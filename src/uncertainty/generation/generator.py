@@ -17,8 +17,8 @@ logger = logging.getLogger(__name__)
 STOP_SEQUENCES = ['\n\n\n\n', '\n\n\n', '\n\n', '\n', 'Question:', 'Context:']
 
 
-class QwenGenerator:
-    """Wrapper for Qwen3-1.7B model with generation utilities."""
+class CausalLMGenerator:
+    """Wrapper for a local causal language model with generation utilities."""
 
     def __init__(self, model_config: ModelConfig):
         """Initialize model.
@@ -43,6 +43,7 @@ class QwenGenerator:
         self.tokenizer, self.model, _ = load_quantized_causal_lm(
             self.config.resolved_model_dir(),
             device_map=self.config.device_map,
+            revision=self.config.revision,
         )
         logger.info("Model loaded successfully.")
 
@@ -68,7 +69,8 @@ class QwenGenerator:
         """
         # DON'T use chat template for few-shot prompts - use raw text
         # The few-shot prompt is already formatted correctly
-        inputs = self.tokenizer(prompt, return_tensors="pt").to("cuda:0")
+        input_device = self.model.get_input_embeddings().weight.device
+        inputs = self.tokenizer(prompt, return_tensors="pt").to(input_device)
         prompt_len = inputs["input_ids"].shape[1]
 
         sampling = resolve_sampling_kwargs(temperature, top_p, top_k, do_sample)

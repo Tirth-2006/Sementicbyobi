@@ -1,4 +1,5 @@
 """Compare greedy clustering with order-independent graph components."""
+import argparse
 import csv
 import json
 import math
@@ -7,17 +8,6 @@ from typing import Any
 
 import numpy as np
 from sklearn.metrics import roc_auc_score
-
-
-CLUSTERS_INPUT = Path(
-    "data/generated/trivia_qa_qwen3_20261024_162539_clusters.json"
-)
-AUROC_DATASET_INPUT = Path(
-    "data/generated/trivia_qa_qwen3_20261024_162539_auroc_dataset.csv"
-)
-OUTPUT_PATH = Path(
-    "data/generated/trivia_qa_qwen3_20261024_162539_clustering_comparison.json"
-)
 
 
 def canonical_partition(clusters: list[list[int]]) -> tuple[tuple[int, ...], ...]:
@@ -117,8 +107,8 @@ def load_dataset(path: Path) -> dict[str, tuple[float, int]]:
     """Load saved question-level entropy and correctness."""
     with path.open("r", encoding="utf-8-sig", newline="") as input_file:
         rows = list(csv.DictReader(input_file))
-    if len(rows) != 100:
-        raise ValueError(f"Expected 100 rows, found {len(rows)}")
+    if not rows:
+        raise ValueError("AUROC dataset must contain at least one row")
     result: dict[str, tuple[float, int]] = {}
     for row in rows:
         question_id = row.get("question_id")
@@ -151,14 +141,22 @@ def aurac(question_ids: list[str], entropy_values: np.ndarray, correct: np.ndarr
     return float(np.trapezoid(accuracy[::-1], coverage[::-1]))
 
 
-def main() -> None:
-    with CLUSTERS_INPUT.open("r", encoding="utf-8") as input_file:
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--clusters", type=Path, required=True)
+    parser.add_argument("--dataset", type=Path, required=True)
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args(argv)
+    output_path = args.output or args.clusters.with_name(
+        f"{args.clusters.stem.removesuffix('_clusters')}_clustering_comparison.json"
+    )
+    with args.clusters.open("r", encoding="utf-8") as input_file:
         cluster_data = json.load(input_file)
     questions = cluster_data.get("questions")
-    if not isinstance(questions, dict) or len(questions) != 100:
-        raise ValueError("Clustering JSON must contain 100 questions")
+    if not isinstance(questions, dict) or not questions:
+        raise ValueError("Clustering JSON must contain a non-empty questions object")
 
-    dataset = load_dataset(AUROC_DATASET_INPUT)
+    dataset = load_dataset(args.dataset)
     if set(dataset) != set(questions):
         raise ValueError("Clustering and AUROC question IDs do not match")
 
@@ -250,12 +248,15 @@ def main() -> None:
         },
         "questions": question_results,
     }
-    OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with OUTPUT_PATH.open("w", encoding="utf-8") as output_file:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open("w", encoding="utf-8") as output_file:
         json.dump(results, output_file, indent=2)
         output_file.write("\n")
 
-    print(f"Questions with different partitions: {partition_changes}/100")
+    print(
+        "Questions with different partitions: "
+        f"{partition_changes}/{len(question_results)}"
+    )
     print(
         f"Greedy: AUROC={results['metrics']['greedy']['auroc']:.6f}, "
         f"AURAC={results['metrics']['greedy']['aurac']:.6f}"
@@ -265,7 +266,7 @@ def main() -> None:
         f"AUROC={results['metrics']['connected_components']['auroc']:.6f}, "
         f"AURAC={results['metrics']['connected_components']['aurac']:.6f}"
     )
-    print(f"Saved results to: {OUTPUT_PATH}")
+    print(f"Saved results to: {output_path}")
 
 
 if __name__ == "__main__":

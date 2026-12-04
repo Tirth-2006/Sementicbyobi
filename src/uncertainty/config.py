@@ -6,6 +6,29 @@ import json
 import os
 
 MODEL_DIR_ENV_VAR = "UNCERTAINTY_MODEL_DIR"
+DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[2] / "configs" / "default.yaml"
+
+
+def load_yaml_config(filepath: str | os.PathLike) -> dict:
+    """Load a YAML experiment configuration and validate its top-level shape."""
+    import yaml
+
+    try:
+        with Path(filepath).open("r", encoding="utf-8") as file:
+            data = yaml.safe_load(file)
+    except yaml.YAMLError as error:
+        raise ValueError(f"Invalid YAML configuration {filepath}: {error}") from error
+    if not isinstance(data, dict):
+        raise ValueError(f"Configuration must contain a YAML object: {filepath}")
+    return data
+
+
+def get_evaluation_setting(name: str):
+    """Return one required evaluation setting from the shared YAML config."""
+    settings = load_yaml_config(DEFAULT_CONFIG_PATH).get("evaluation")
+    if not isinstance(settings, dict) or name not in settings:
+        raise ValueError(f"Missing evaluation setting: {name}")
+    return settings[name]
 
 
 def resolve_model_dir(model_dir: Optional[str | os.PathLike] = None) -> Path:
@@ -21,7 +44,7 @@ def resolve_model_dir(model_dir: Optional[str | os.PathLike] = None) -> Path:
         raise RuntimeError(
             "No model directory configured. Set the "
             f"{MODEL_DIR_ENV_VAR} environment variable (or pass model_dir) "
-            "to the local Qwen3-1.7B directory containing config.json."
+            "to a local Hugging Face model directory containing config.json."
         )
     path = Path(candidate).expanduser()
     if not path.is_dir():
@@ -41,10 +64,17 @@ class ModelConfig:
     ``model_dir`` is optional here; call :meth:`resolved_model_dir` to apply the
     environment-variable fallback and validate the location.
     """
-    model_name: str = "Qwen3-1.7B"
+    model_name: str = "local-causal-lm"
     model_dir: Optional[str] = None
-    quantization: str = "4bit"
+    quantization: str = "4bit_nf4_double"
     device_map: str = "auto"
+    revision: Optional[str] = None
+
+    def __post_init__(self):
+        if self.quantization not in {"4bit", "4bit_nf4_double"}:
+            raise ValueError(
+                "Only 4-bit NF4 with double quantization is currently supported"
+            )
 
     def resolved_model_dir(self) -> Path:
         """Return the validated model directory (argument, then env var)."""
@@ -71,27 +101,32 @@ class GenerationConfig:
     # Sampling. ``do_sample`` is honoured by the generator (sampling happens only
     # when it is true AND the temperature is > 0; otherwise decoding is greedy).
     do_sample: bool = True
-    # Recorded for protocol documentation only. Prompts are raw few-shot text and
-    # no chat template is applied, so Qwen3's thinking toggle is never used.
-    # ``True`` is not implemented and is rejected.
-    enable_thinking: bool = False
-
-    def __post_init__(self):
-        if self.enable_thinking:
-            raise ValueError(
-                "enable_thinking=True is not supported: generation uses raw "
-                "few-shot text prompts without a chat template."
-            )
 
 
 @dataclass
 class DataConfig:
     """Dataset configuration."""
+    num_questions: int
     dataset_name: str = "trivia_qa"
-    num_questions: int = 100
     num_few_shot: int = 5
     random_seed: int = 42
     split: str = "validation"
+    nested_sample_prefix_size: int = 100
+
+    def __post_init__(self):
+        if type(self.num_questions) is not int or self.num_questions < 1:
+            raise ValueError("num_questions must be a positive integer")
+        if type(self.num_few_shot) is not int or self.num_few_shot < 0:
+            raise ValueError("num_few_shot must be a non-negative integer")
+        if (
+            type(self.nested_sample_prefix_size) is not int
+            or self.nested_sample_prefix_size < 1
+        ):
+            raise ValueError("nested_sample_prefix_size must be a positive integer")
+        if self.split != "validation":
+            raise ValueError(
+                "Only the TriviaQA validation split is currently supported"
+            )
 
 
 @dataclass
@@ -100,7 +135,7 @@ class ExperimentConfig:
     model: ModelConfig
     generation: GenerationConfig
     data: DataConfig
-    output_dir: str = "data/generated"
+    output_dir: str = "results"
 
     def __post_init__(self):
         """Ensure output directory exists."""
@@ -122,7 +157,24 @@ class ExperimentConfig:
 
     @classmethod
     def load(cls, filepath: str):
-        """Load configuration from JSON file."""
+        """Load configuration from JSON or the shared YAML experiment config."""
+        if Path(filepath).suffix.lower() in {".yaml", ".yml"}:
+            data = load_yaml_config(filepath)
+            model_data = dict(data.get("model", {}))
+            if "name" in model_data:
+                model_data["model_name"] = model_data.pop("name")
+            generation_data = dict(data.get("generation", {}))
+            data_config = dict(data.get("data", {}))
+            if "dataset" in data_config:
+                data_config["dataset_name"] = data_config.pop("dataset")
+            if "few_shot_examples" in data_config:
+                data_config["num_few_shot"] = data_config.pop("few_shot_examples")
+            return cls(
+                model=ModelConfig(**model_data),
+                generation=GenerationConfig(**generation_data),
+                data=DataConfig(**data_config),
+                output_dir=data.get("output_dir", "results"),
+            )
         with open(filepath, 'r') as f:
             data = json.load(f)
         return cls(
@@ -135,8 +187,4 @@ class ExperimentConfig:
 
 def get_default_config() -> ExperimentConfig:
     """Get default experiment configuration."""
-    return ExperimentConfig(
-        model=ModelConfig(),
-        generation=GenerationConfig(),
-        data=DataConfig()
-    )
+    return ExperimentConfig.load(str(DEFAULT_CONFIG_PATH))

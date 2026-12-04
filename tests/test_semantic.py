@@ -6,6 +6,7 @@ from uncertainty.semantic.clustering import (
     ENTAILMENT_THRESHOLD,
     cluster_answers,
     compare_answers,
+    entailment_label_index,
 )
 from uncertainty.semantic.semantic_entropy import calculate_entropy
 
@@ -60,6 +61,22 @@ def test_compare_answers_requires_both_directions_and_threshold():
         return [{"label": label, "score": 0.99}]
 
     assert compare_answers(one_way, "q", "a", "b")[0] is False
+
+
+def test_entailment_label_index_comes_from_model_mapping():
+    assert entailment_label_index(
+        {0: "contradiction", 1: "entailment", 2: "neutral"}
+    ) == 1
+    with pytest.raises(ValueError, match="id2label"):
+        entailment_label_index({0: "LABEL_0", 1: "LABEL_1"})
+
+
+def test_compare_answers_rejects_non_finite_nli_scores():
+    invalid = lambda _premise, **_kwargs: [
+        {"label": "entailment", "score": float("nan")}
+    ]
+    with pytest.raises(ValueError, match="invalid label or score"):
+        compare_answers(invalid, "q", "a", "b")
 
 
 def test_cluster_answers_groups_equivalent_answers():

@@ -7,6 +7,7 @@ DeBERTa pipeline lazily (importing ``transformers`` only when called).
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any, Callable, List, Tuple, TypedDict, cast
 
@@ -33,16 +34,34 @@ class PairComparison(TypedDict):
 NLIModel = Callable[..., List[dict[str, Any]]]
 
 
+def entailment_label_index(id2label: dict[Any, Any]) -> int:
+    """Return the entailment class index from a model's configured labels."""
+    matches = [
+        int(index)
+        for index, label in id2label.items()
+        if isinstance(label, str) and label.strip().lower() == "entailment"
+    ]
+    if len(matches) != 1:
+        raise ValueError(
+            "NLI model config must map exactly one class to 'entailment' "
+            f"in id2label; found {matches}"
+        )
+    return matches[0]
+
+
 def load_nli_pipeline(model_name: str = NLI_MODEL_NAME) -> NLIModel:
     """Create the Transformers NLI pipeline (heavy; imports lazily)."""
     import torch
     from transformers import pipeline
 
     device = 0 if torch.cuda.is_available() else -1
-    return cast(
-        NLIModel,
-        pipeline("text-classification", model=model_name, device=device),
-    )
+    classifier = pipeline("text-classification", model=model_name, device=device)
+    model_config = getattr(classifier.model, "config", None)
+    id2label = getattr(model_config, "id2label", None)
+    if not isinstance(id2label, dict):
+        raise ValueError(f"NLI model {model_name!r} has no id2label mapping")
+    classifier.entailment_label_index = entailment_label_index(id2label)
+    return cast(NLIModel, classifier)
 
 
 def load_question(input_path: Path, question_id: str) -> Tuple[str, List[str]]:
@@ -82,11 +101,21 @@ def compare_answers(
     threshold: float = ENTAILMENT_THRESHOLD,
 ) -> Tuple[bool, NLIResult, NLIResult]:
     """Check whether two answers mutually entail one another."""
+    if not math.isfinite(threshold) or not 0.0 <= threshold <= 1.0:
+        raise ValueError("Entailment threshold must be finite and between 0 and 1")
     premise = f"Question: {question}\nAnswer: {answer_a}"
     hypothesis = f"Question: {question}\nAnswer: {answer_b}"
 
     result_ab = cast(NLIResult, nli(premise, text_pair=hypothesis)[0])
     result_ba = cast(NLIResult, nli(hypothesis, text_pair=premise)[0])
+    for direction, result in (("a_to_b", result_ab), ("b_to_a", result_ba)):
+        if (
+            not isinstance(result.get("label"), str)
+            or not isinstance(result.get("score"), (int, float))
+            or not math.isfinite(float(result["score"]))
+            or not 0.0 <= float(result["score"]) <= 1.0
+        ):
+            raise ValueError(f"NLI result {direction} has an invalid label or score")
 
     mutually_entail = (
         result_ab["label"].lower() == "entailment"

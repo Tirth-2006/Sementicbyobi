@@ -1,16 +1,11 @@
 """Evaluate human semantic-equivalence labels against saved NLI decisions."""
+import argparse
 import csv
 import json
 from pathlib import Path
 from typing import Any
 
 
-INPUT_PATH = Path(
-    "data/generated/trivia_qa_qwen3_20261024_162539_manual_cluster_validation.csv"
-)
-OUTPUT_PATH = Path(
-    "data/generated/trivia_qa_qwen3_20261024_162539_manual_cluster_validation_results.json"
-)
 REQUIRED_COLUMNS = {
     "review_id",
     "question_id",
@@ -114,8 +109,15 @@ def calculate_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def main() -> None:
-    rows = load_rows(INPUT_PATH)
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--input", type=Path, required=True)
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args(argv)
+    output_path = args.output or args.input.with_name(
+        f"{args.input.stem}_evaluation.json"
+    )
+    rows = load_rows(args.input)
     duplicate_groups: dict[tuple[str, str, str], list[str]] = {}
     for row in rows:
         duplicate_groups.setdefault(pair_key(row), []).append(row["review_id"])
@@ -147,7 +149,7 @@ def main() -> None:
         if row["nli"] != row["manual"]
     ]
     output = {
-        "input_file": str(INPUT_PATH),
+        "input_file": str(args.input),
         "metrics_all_rows": metrics_all,
         "metrics_unique_unordered_pairs": metrics_unique,
         "duplicate_groups": [
@@ -161,8 +163,8 @@ def main() -> None:
         ],
         "disagreements": disagreements,
     }
-    OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    OUTPUT_PATH.write_text(json.dumps(output, indent=2) + "\n", encoding="utf-8")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(output, indent=2) + "\n", encoding="utf-8")
 
     print("All annotated rows:")
     print(json.dumps(metrics_all, indent=2))
@@ -177,7 +179,7 @@ def main() -> None:
             f"manual={disagreement['manual_label']} "
             f"({disagreement['answer_a']} vs {disagreement['answer_b']})"
         )
-    print(f"Saved results to: {OUTPUT_PATH}")
+    print(f"Saved results to: {output_path}")
 
 
 if __name__ == "__main__":

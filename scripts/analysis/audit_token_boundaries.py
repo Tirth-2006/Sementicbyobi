@@ -1,4 +1,5 @@
 """Audit prompt/answer token boundary crossings without model inference."""
+import argparse
 import json
 from pathlib import Path
 from typing import Any
@@ -8,12 +9,16 @@ from uncertainty.models import load_tokenizer
 from uncertainty.utils.alignment import build_prompt
 
 
-INPUT_PATH = Path("data/generated/trivia_qa_qwen3_20261024_162539.json")
-OUTPUT_PATH = Path("data/generated/token_boundary_audit.json")
-
-
-def main() -> None:
-    with INPUT_PATH.open("r", encoding="utf-8") as input_file:
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--input", type=Path, required=True)
+    parser.add_argument("--model-dir", type=Path)
+    parser.add_argument("--output", type=Path)
+    args = parser.parse_args(argv)
+    output_path = args.output or args.input.with_name(
+        f"{args.input.stem}_boundary_audit.json"
+    )
+    with args.input.open("r", encoding="utf-8") as input_file:
         data = json.load(input_file)
 
     generations = data.get("generations")
@@ -21,14 +26,15 @@ def main() -> None:
     if not isinstance(generations, dict) or not isinstance(few_shot_prompt, str):
         raise ValueError("Generation JSON is missing the required saved fields")
 
-    model_dir = resolve_model_dir()
+    model_dir = resolve_model_dir(args.model_dir)
     tokenizer = load_tokenizer(model_dir)
     crossing_cases: list[dict[str, Any]] = []
     first_scored_before_boundary: list[dict[str, Any]] = []
     answer_count = 0
     answer_token_count = 0
 
-    for question_id, record in generations.items():
+    for question_id in sorted(generations):
+        record = generations[question_id]
         question = record.get("question")
         responses = record.get("high_temp_generations", {}).get("responses")
         if not isinstance(question, str) or not isinstance(responses, list):
@@ -98,7 +104,7 @@ def main() -> None:
 
     output = {
         "metadata": {
-            "input_file": str(INPUT_PATH),
+            "input_file": str(args.input),
             "model_dir": str(model_dir),
             "tokenizer_call": "add_special_tokens=True, return_offsets_mapping=True",
             "model_inference_rerun": False,
@@ -139,8 +145,8 @@ def main() -> None:
             ),
         },
     }
-    OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with OUTPUT_PATH.open("w", encoding="utf-8") as output_file:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open("w", encoding="utf-8") as output_file:
         json.dump(output, output_file, indent=2, ensure_ascii=False)
         output_file.write("\n")
 
@@ -157,7 +163,7 @@ def main() -> None:
         "First scored token starts before boundary: "
         f"{output['summary']['answers_with_first_scored_token_before_boundary']}"
     )
-    print(f"Saved audit to: {OUTPUT_PATH}")
+    print(f"Saved audit to: {output_path}")
 
 
 if __name__ == "__main__":

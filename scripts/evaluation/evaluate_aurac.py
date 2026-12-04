@@ -1,5 +1,6 @@
 """Evaluate entropy-based selective answering with a rejection-accuracy curve."""
 import csv
+import argparse
 import json
 import math
 from pathlib import Path
@@ -8,20 +9,8 @@ from typing import Any
 import numpy as np
 
 from uncertainty.evaluation.selective_prediction import rejection_curve
+from uncertainty.config import DEFAULT_CONFIG_PATH, load_yaml_config
 
-
-INPUT_PATH = Path(
-    "data/generated/trivia_qa_qwen3_20261024_162539_auroc_dataset.csv"
-)
-RESULTS_PATH = Path(
-    "data/generated/trivia_qa_qwen3_20261024_162539_aurac_results.json"
-)
-CURVE_PATH = Path(
-    "data/generated/trivia_qa_qwen3_20261024_162539_aurac_curve.csv"
-)
-EXPECTED_ROWS = 100
-RANDOM_SIMULATIONS = 20_000
-RANDOM_SEED = 20261031
 REQUIRED_COLUMNS = {"question_id", "entropy_nats", "correct"}
 CURVE_FIELDS = [
     "rejection_rate_percent",
@@ -45,8 +34,8 @@ def load_observations(path: Path) -> tuple[list[str], np.ndarray, np.ndarray]:
             )
         rows = list(reader)
 
-    if len(rows) != EXPECTED_ROWS:
-        raise ValueError(f"Expected {EXPECTED_ROWS} rows, found {len(rows)}")
+    if not rows:
+        raise ValueError("CSV must contain at least one observation")
 
     question_ids: list[str] = []
     entropy_values: list[float] = []
@@ -116,11 +105,13 @@ def make_curve_rows(
     return rows
 
 
-def random_baseline_auracs(correct: np.ndarray) -> np.ndarray:
+def random_baseline_auracs(
+    correct: np.ndarray, simulations: int, seed: int
+) -> np.ndarray:
     """Simulate random rejection orders using the same curve convention."""
-    rng = np.random.default_rng(RANDOM_SEED)
-    auracs = np.empty(RANDOM_SIMULATIONS, dtype=float)
-    for simulation_index in range(RANDOM_SIMULATIONS):
+    rng = np.random.default_rng(seed)
+    auracs = np.empty(simulations, dtype=float)
+    for simulation_index in range(simulations):
         rejection_order = rng.permutation(len(correct))
         _, _, _, auracs[simulation_index] = rejection_curve(
             correct, rejection_order
@@ -128,8 +119,30 @@ def random_baseline_auracs(correct: np.ndarray) -> np.ndarray:
     return auracs
 
 
-def main() -> None:
-    question_ids, entropy, correct = load_observations(INPUT_PATH)
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--input", type=Path, required=True)
+    parser.add_argument("--results", type=Path)
+    parser.add_argument("--curve", type=Path)
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH)
+    args = parser.parse_args(argv)
+    try:
+        config = load_yaml_config(args.config)
+        settings = config.get("evaluation", {})
+    except (OSError, ValueError) as error:
+        parser.error(f"Could not load configuration {args.config}: {error}")
+    if not isinstance(settings, dict):
+        parser.error("Configuration section 'evaluation' must be an object")
+    simulations = settings.get("metric_random_simulations")
+    random_seed = settings.get("metric_random_seed")
+    if type(simulations) is not int or simulations < 1 or type(random_seed) is not int:
+        parser.error("Configured simulation count and seed must be positive integers")
+    base_name = args.input.stem.removesuffix("_auroc_dataset")
+    results_path = args.results or args.input.with_name(
+        f"{base_name}_aurac_results.json"
+    )
+    curve_path = args.curve or args.input.with_name(f"{base_name}_aurac_curve.csv")
+    question_ids, entropy, correct = load_observations(args.input)
 
     # Highest entropy is rejected first. Exact ties use question ID ascending.
     entropy_rejection_order = np.asarray(
@@ -146,14 +159,14 @@ def main() -> None:
         coverage, displayed_accuracy, integration_accuracy
     )
 
-    random_auracs = random_baseline_auracs(correct)
+    random_auracs = random_baseline_auracs(correct, simulations, random_seed)
     random_interval = np.percentile(random_auracs, [2.5, 97.5])
     random_mean = float(random_auracs.mean())
     initial_accuracy = float(correct.mean())
 
     results = {
-        "input_csv": str(INPUT_PATH),
-        "curve_csv": str(CURVE_PATH),
+        "input_csv": str(args.input),
+        "curve_csv": str(curve_path),
         "n_questions": len(correct),
         "correct_answers": int(correct.sum()),
         "incorrect_answers": int(len(correct) - correct.sum()),
@@ -182,8 +195,8 @@ def main() -> None:
             ),
         },
         "random_rejection_baseline": {
-            "simulations": RANDOM_SIMULATIONS,
-            "random_seed": RANDOM_SEED,
+            "simulations": simulations,
+            "random_seed": random_seed,
             "mean_aurac": random_mean,
             "confidence_interval_95_percentile": [
                 float(random_interval[0]),
@@ -194,12 +207,13 @@ def main() -> None:
     }
 
     # Every validation step occurs before either output is written.
-    RESULTS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with CURVE_PATH.open("w", encoding="utf-8", newline="") as curve_file:
+    results_path.parent.mkdir(parents=True, exist_ok=True)
+    curve_path.parent.mkdir(parents=True, exist_ok=True)
+    with curve_path.open("w", encoding="utf-8", newline="") as curve_file:
         writer = csv.DictWriter(curve_file, fieldnames=CURVE_FIELDS)
         writer.writeheader()
         writer.writerows(curve_rows)
-    with RESULTS_PATH.open("w", encoding="utf-8") as results_file:
+    with results_path.open("w", encoding="utf-8") as results_file:
         json.dump(results, results_file, indent=2)
         results_file.write("\n")
 
@@ -212,8 +226,8 @@ def main() -> None:
         f"[{random_interval[0]:.6f}, {random_interval[1]:.6f}]"
     )
     print(f"Entropy minus random-baseline AURAC: {aurac - random_mean:.6f}")
-    print(f"Results file: {RESULTS_PATH}")
-    print(f"Curve file: {CURVE_PATH}")
+    print(f"Results file: {results_path}")
+    print(f"Curve file: {curve_path}")
 
 
 if __name__ == "__main__":

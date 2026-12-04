@@ -6,16 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-
-
-DEFAULT_INPUT = Path(
-    "data/generated/trivia_qa_qwen3_20261024_162539_clusters.json"
-)
-DEFAULT_OUTPUT = Path(
-    "data/generated/trivia_qa_qwen3_20261024_162539_manual_cluster_validation.csv"
-)
-DEFAULT_PAIRS = 50
-DEFAULT_SEED = 20261102
+from uncertainty.config import DEFAULT_CONFIG_PATH, load_yaml_config
 FIELDS = [
     "review_id",
     "question_id",
@@ -137,16 +128,41 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Export answer pairs for manual semantic-equivalence labels"
     )
-    parser.add_argument("--input", type=Path, default=DEFAULT_INPUT)
-    parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
-    parser.add_argument("--pairs", type=int, default=DEFAULT_PAIRS)
-    parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    parser.add_argument("--input", type=Path, required=True)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--pairs", type=int)
+    parser.add_argument("--seed", type=int)
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH)
     args = parser.parse_args()
+    try:
+        config = load_yaml_config(args.config)
+        settings = config.get("evaluation", {})
+    except (OSError, ValueError) as error:
+        parser.error(f"Could not load configuration {args.config}: {error}")
+    if not isinstance(settings, dict):
+        parser.error("Configuration section 'evaluation' must be an object")
+    pair_count = (
+        args.pairs
+        if args.pairs is not None
+        else settings.get("manual_review_pairs")
+    )
+    seed = (
+        args.seed
+        if args.seed is not None
+        else settings.get("analysis_random_seed")
+    )
+    if type(pair_count) is not int or pair_count < 1:
+        parser.error("Configured manual-review pair count must be positive")
+    if type(seed) is not int:
+        parser.error("Configured analysis random seed must be an integer")
 
     candidates = load_candidates(args.input)
-    selected = sample_candidates(candidates, args.pairs, args.seed)
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    with args.output.open("w", encoding="utf-8-sig", newline="") as output_file:
+    selected = sample_candidates(candidates, pair_count, seed)
+    output_path = args.output or args.input.with_name(
+        f"{args.input.stem}_manual_review.csv"
+    )
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open("w", encoding="utf-8-sig", newline="") as output_file:
         writer = csv.DictWriter(output_file, fieldnames=FIELDS)
         writer.writeheader()
         writer.writerows(selected)
@@ -158,7 +174,7 @@ def main() -> None:
     print(f"Exported pairs: {len(selected)}")
     print(f"NLI predicted equivalent: {positive_count}")
     print(f"NLI predicted non-equivalent: {len(selected) - positive_count}")
-    print(f"Output file: {args.output}")
+    print(f"Output file: {output_path}")
     print(
         "Fill manual_semantically_equivalent with 1 for equivalent or 0 "
         "for non-equivalent; optionally add review_notes."
