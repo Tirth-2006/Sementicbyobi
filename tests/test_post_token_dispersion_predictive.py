@@ -380,15 +380,17 @@ def test_extractors_checkpoint_each_question_and_resume(tmp_path, monkeypatch):
         "  metric_bootstrap_resamples: 1\n",
         encoding="utf-8",
     )
-    monkeypatch.setattr(
-        base,
-        "nested_oof",
-        lambda features, y, **_settings: (
+    nested_oof_settings = []
+
+    def fake_nested_oof(features, y, **settings):
+        nested_oof_settings.append(settings)
+        return (
             np.linspace(0.2, 0.8, len(y)),
             np.asarray([0, 0, 0, 0, 1, 1, 1, 1]),
             [0.1, 1.0],
-        ),
-    )
+        )
+
+    monkeypatch.setattr(base, "nested_oof", fake_nested_oof)
     evaluator.main(
         [
             "--hidden-features",
@@ -417,6 +419,14 @@ def test_extractors_checkpoint_each_question_and_resume(tmp_path, monkeypatch):
         encoding="utf-8", newline=""
     ) as file:
         assert len(list(csv.DictReader(file))) == 4 * len(question_ids)
+    post_token_results = json.loads(
+        (tmp_path / "evaluation" / "mock_model.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert post_token_results["settings"]["outer_folds"] == 2
+    assert post_token_results["settings"]["inner_folds"] == 2
+    assert post_token_results["settings"]["outer_repeats"] == 1
     comparison.main(
         [
             "--hidden-features",
@@ -447,3 +457,18 @@ def test_extractors_checkpoint_each_question_and_resume(tmp_path, monkeypatch):
         encoding="utf-8", newline=""
     ) as file:
         assert len(list(csv.DictReader(file))) == 3 * len(question_ids)
+    comparison_results = json.loads(
+        (tmp_path / "comparison" / "mock_model_results.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert comparison_results["settings"]["outer_folds"] == 2
+    assert comparison_results["settings"]["inner_folds"] == 2
+    assert comparison_results["settings"]["outer_repeats"] == 1
+    assert len(nested_oof_settings) == 7
+    assert all(
+        settings["outer_folds"] == 2
+        and settings["inner_folds"] == 2
+        and settings["outer_repeats"] == 1
+        for settings in nested_oof_settings
+    )
