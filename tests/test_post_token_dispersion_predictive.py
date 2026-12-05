@@ -257,6 +257,18 @@ def test_extractors_checkpoint_each_question_and_resume(tmp_path, monkeypatch):
             "device_map": "auto",
         },
     )
+    extraction_environment = {
+        "python": "3.13.0",
+        "platform": "test-platform",
+        "packages": {
+            "torch": "2.15.0+cu132",
+            "transformers": "4.57.6",
+            "bitsandbytes": "0.50.2",
+        },
+    }
+    monkeypatch.setattr(
+        predictor, "collect_environment", lambda: extraction_environment
+    )
     monkeypatch.setattr(
         predictor,
         "load_model",
@@ -296,12 +308,26 @@ def test_extractors_checkpoint_each_question_and_resume(tmp_path, monkeypatch):
     assert len(json.loads((predictor_dir / "checkpoint.json").read_text())[
         "completed_question_indices"
     ]) == 8
+    extraction_metadata = json.loads(
+        (predictor_dir / "metadata.json").read_text(encoding="utf-8")
+    )
+    assert extraction_metadata["environment"] == extraction_environment
     monkeypatch.setattr(
         predictor,
         "extract_record",
         lambda *args: pytest.fail("completed questions should be skipped on resume"),
     )
     predictor.main(shared_args + ["--resume"])
+    monkeypatch.setattr(
+        predictor,
+        "collect_environment",
+        lambda: {
+            **extraction_environment,
+            "packages": {**extraction_environment["packages"], "torch": "changed"},
+        },
+    )
+    with pytest.raises(ValueError, match="do not match"):
+        predictor.main(shared_args + ["--resume"])
 
     del answer_memmap
     selected_state_indices = []

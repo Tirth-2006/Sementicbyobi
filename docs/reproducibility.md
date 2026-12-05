@@ -24,6 +24,15 @@ python -m pip install -e .
 export UNCERTAINTY_MODEL_DIR=/path/to/local-causal-lm
 ```
 
+For a long-running extraction, use `requirements-lock.txt` and the Python/CUDA build recorded in
+that lock's header. The lock pins the package environment; extraction metadata records Python,
+platform, and package versions, and the checkpoint fingerprint rejects a resume under a different
+environment.
+
+```powershell
+python -m pip install -r requirements-lock.txt
+```
+
 All model-loading scripts go through `uncertainty.models`, which raises a clear error when the
 variable is unset or the directory lacks `config.json`. Pass `--model-dir` to select a different
 local model without changing the environment variable. Configure `model.quantization` as

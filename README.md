@@ -294,6 +294,7 @@ Predictor-state dispersion produced the strongest numerical point estimates in t
 ├── tests/                           # Offline pytest suite
 ├── requirements.txt                 # Full model-experiment environment
 ├── requirements-test.txt            # CPU-only test/CI environment
+├── requirements-lock.txt            # Pinned model-run environment
 ├── pyproject.toml
 └── README.md
 ```
@@ -348,6 +349,15 @@ For model-backed stages, install a CUDA build of PyTorch for your platform, then
 ```bash
 export UNCERTAINTY_MODEL_DIR=/path/to/Qwen3-1.7B        # Linux / macOS
 $env:UNCERTAINTY_MODEL_DIR = "D:\models\Qwen3-1.7B"     # Windows PowerShell
+```
+
+For a reproducible long model run, use the pinned versions in
+`requirements-lock.txt` with the matching Python and CUDA-capable PyTorch build. Hidden-state
+extraction metadata records the Python and package versions; resuming an extraction with a
+different environment is rejected to avoid mixing features from different runtimes.
+
+```powershell
+python -m pip install -r requirements-lock.txt
 ```
 
 There is no built-in model path; scripts fail with a clear error if the variable is unset. Many

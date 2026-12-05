@@ -27,7 +27,7 @@ from uncertainty.models import (
     model_loading_metadata,
     model_loading_options_from_generation,
 )
-from uncertainty.utils.provenance import sha256_file
+from uncertainty.utils.provenance import collect_environment, sha256_file
 
 
 def load_model(
@@ -221,6 +221,7 @@ def main(argv: list[str] | None = None) -> None:
     model_config = model.config
     loading_metadata = model_loading_metadata(model)
     model_revision = getattr(model_config, "_commit_hash", None)
+    environment = collect_environment()
     layer_count = getattr(model_config, "num_hidden_layers", None)
     if layer_count is None:
         layer_count = getattr(model_config, "n_layer", None)
@@ -248,6 +249,7 @@ def main(argv: list[str] | None = None) -> None:
         "model_name": model_name,
         "model_revision": model_revision,
         "model_loading": model_loading_identity(model),
+        "environment": environment,
         "answer_counts": response_counts,
         "answer_feature_shape": feature_shape,
         "answer_feature_dtype": "float32",
@@ -317,6 +319,7 @@ def main(argv: list[str] | None = None) -> None:
         "model": model_name,
         "model_revision": model_revision,
         **loading_metadata,
+        "environment": environment,
         "tokenizer_call": "add_special_tokens=True, return_offsets_mapping=True",
         "prompt_format": "saved few-shot prompt plus Question/Answer raw text",
         "answer_boundary": (
