@@ -1,0 +1,12 @@
+{
+ "probe L21 mean": 0.7967625014350614,
+ "entropy-only LR (sem+tok)": 0.8493868870921009,
+ "stacked: entropy + probe L21 mean": 0.8553731433038667,
+ "probe L14 mean": 0.7791262799381148,
+ "probe L28 mean": 0.7693569284765388,
+ "probe L14 last": 0.7734789715666497,
+ "probe L21 last": 0.7747363587161531,
+ "probe L28 last": 0.7277100793247284,
+ "semantic entropy (raw)": 0.8404020358738022,
+ "token entropy (raw)": 0.8197289510657723
+}
