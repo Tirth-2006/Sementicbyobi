@@ -29,5 +29,5 @@
 - Everything from this run is labelled 4-bit NF4.
 
 ## Deviations
-14 Dec 2026: median C sat at the lower grid edge for all probes after seeing results; ran an
+16 Dec 2026: after seeing that median C sat at the lower grid edge for all probes, ran an
 extended-grid sensitivity analysis (grid down to 5e-5). Pre-registered results remain primary.

@@ -1,0 +1,164 @@
+{
+  "experiment": "post_token_dispersion_predictive_evaluation",
+  "question_unit": "one independent question-level sample",
+  "configurations": {
+    "semantic_entropy": {
+      "configuration": "semantic_entropy",
+      "feature_dimension": 1,
+      "best_C_by_outer_fold": [
+        0.1,
+        0.1,
+        0.1,
+        0.1,
+        0.1
+      ],
+      "auroc_incorrect": 0.8376467179461947,
+      "aurac": 0.43431740865076734,
+      "spearman_uncertainty_vs_correct": -0.5003461856400153,
+      "accuracy_at_0_5": 0.811,
+      "precision_at_0_5": 0.625,
+      "recall_at_0_5": 0.5394190871369294,
+      "f1_at_0_5": 0.579064587973274
+    },
+    "token_entropy": {
+      "configuration": "token_entropy",
+      "feature_dimension": 1,
+      "best_C_by_outer_fold": [
+        0.1,
+        0.1,
+        0.1,
+        0.1,
+        0.1
+      ],
+      "auroc_incorrect": 0.8191713271994709,
+      "aurac": 0.4462853988669424,
+      "spearman_uncertainty_vs_correct": -0.472872566058913,
+      "accuracy_at_0_5": 0.812,
+      "precision_at_0_5": 0.6992481203007519,
+      "recall_at_0_5": 0.38589211618257263,
+      "f1_at_0_5": 0.49732620320855614
+    },
+    "semantic_plus_token_entropy": {
+      "configuration": "semantic_plus_token_entropy",
+      "feature_dimension": 2,
+      "best_C_by_outer_fold": [
+        1.0,
+        0.1,
+        0.1,
+        0.1,
+        1.0
+      ],
+      "auroc_incorrect": 0.850595072135754,
+      "aurac": 0.45861469601838956,
+      "spearman_uncertainty_vs_correct": -0.519428837368066,
+      "accuracy_at_0_5": 0.805,
+      "precision_at_0_5": 0.6138613861386139,
+      "recall_at_0_5": 0.5145228215767634,
+      "f1_at_0_5": 0.5598194130925508
+    },
+    "semantic_plus_token_entropy_plus_post_token_dispersion": {
+      "configuration": "semantic_plus_token_entropy_plus_post_token_dispersion",
+      "feature_dimension": 3,
+      "best_C_by_outer_fold": [
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ],
+      "auroc_incorrect": 0.8512073650085558,
+      "aurac": 0.4653189053868568,
+      "spearman_uncertainty_vs_correct": -0.5203359880964282,
+      "accuracy_at_0_5": 0.802,
+      "precision_at_0_5": 0.6038647342995169,
+      "recall_at_0_5": 0.5186721991701245,
+      "f1_at_0_5": 0.5580357142857143
+    }
+  },
+  "paired_bootstrap_metric_differences": {
+    "comparison": "semantic_plus_token_entropy_plus_post_token_dispersion minus semantic_plus_token_entropy",
+    "resamples": 2000,
+    "random_seed": 20261106,
+    "confidence_intervals_95": {
+      "auroc_incorrect": [
+        -0.0025099995976965465,
+        0.003631163212997101
+      ],
+      "aurac": [
+        -0.0044916905944886246,
+        0.016016595546872455
+      ],
+      "spearman_uncertainty_vs_correct": [
+        -0.005393733402748212,
+        0.0037346210861211636
+      ],
+      "accuracy_at_0_5": [
+        -0.008000000000000007,
+        0.0020000000000000018
+      ],
+      "precision_at_0_5": [
+        -0.02494785460457923,
+        0.0030538698703997586
+      ],
+      "recall_at_0_5": [
+        0.0,
+        0.012987012987012991
+      ],
+      "f1_at_0_5": [
+        -0.00976497614408045,
+        0.006850261624158998
+      ]
+    },
+    "valid_samples": {
+      "auroc_incorrect": 2000,
+      "aurac": 2000,
+      "spearman_uncertainty_vs_correct": 2000,
+      "accuracy_at_0_5": 2000,
+      "precision_at_0_5": 2000,
+      "recall_at_0_5": 2000,
+      "f1_at_0_5": 2000
+    },
+    "undefined_samples": {
+      "auroc_incorrect": 0,
+      "aurac": 0,
+      "spearman_uncertainty_vs_correct": 0,
+      "accuracy_at_0_5": 0,
+      "precision_at_0_5": 0,
+      "recall_at_0_5": 0,
+      "f1_at_0_5": 0
+    }
+  },
+  "data_audit": {
+    "questions": 1000,
+    "correct": 241,
+    "incorrect": 759,
+    "question_ids_match": true,
+    "post_token": {
+      "answer_shape": [
+        10000,
+        2048
+      ],
+      "answer_dtype": "float32",
+      "dispersion_dtype": "float64",
+      "all_finite": true
+    },
+    "all_features_finite": true
+  },
+  "settings": {
+    "outer_folds": 5,
+    "inner_folds": 5,
+    "outer_repeats": 1,
+    "shuffle": true,
+    "random_state": 20261106,
+    "regularization_grid": [
+      0.1,
+      1.0
+    ],
+    "scaler": "StandardScaler inside Pipeline",
+    "classifier": "LogisticRegression solver=lbfgs max_iter=1000",
+    "selection_metric": "inner-fold AUROC",
+    "uncertainty": "1 - predicted probability of correctness",
+    "post_token_dispersion_arithmetic": "float64",
+    "bootstrap_resamples": 2000
+  }
+}
